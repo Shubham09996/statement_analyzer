@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StatementLens AI — PDF OCR &amp; Tampering Forensics Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Navigation -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+            <path d="M9 15l2 2 4-4"/>
+          </svg>
+        </div>
+        <div>
+          <h1>StatementLens <span class="badge-ai">Hybrid OCR + RAG + Forensics</span></h1>
+          <p class="subtitle">Cost-Efficient PDF Extraction, RAG Q&amp;A, Balance Reconciliation &amp; Edit Detection</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="apiStatusPill" class="status-pill">
+          <span class="dot"></span>
+          <span id="apiStatusText">Checking OpenAI key...</span>
+        </div>
+        <button id="toggleSettingsBtn" class="btn btn-ghost" type="button">
+          API Settings
+        </button>
+        <button id="loadSampleBtn" class="btn btn-secondary" type="button">
+          Load Example JSON
+        </button>
+      </div>
+    </header>
+
+    <!-- Collapsible API Settings -->
+    <section id="settingsPanel" class="settings-panel hidden">
+      <div class="settings-grid">
+        <div class="field">
+          <label for="modelSelect">OpenAI Model</label>
+          <select id="modelSelect">
+            <option value="gpt-4o-mini" selected>gpt-4o-mini (Recommended — ~15x Lower Cost, Fast OCR + RAG)</option>
+            <option value="gpt-4.1-mini">gpt-4.1-mini (Low Cost)</option>
+            <option value="gpt-4o">gpt-4o (High Accuracy Vision)</option>
+            <option value="gpt-4.1">gpt-4.1</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="apiKeyOverride">Override OpenAI Secret Key (optional — defaults to server .env key)</label>
+          <input id="apiKeyOverride" type="password" placeholder="Leave blank to use configured server key, or paste sk-..." autocomplete="off" />
+        </div>
+      </div>
+    </section>
+
+    <!-- Upload & Action Card -->
+    <section class="upload-section">
+      <div id="dropZone" class="drop-zone">
+        <input id="pdfInput" type="file" accept=".pdf,application/pdf" hidden />
+        <div class="drop-icon">
+          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+        </div>
+        <div class="drop-text">
+          <strong id="selectedFileName">Drop a Bank Statement PDF here, or click to browse</strong>
+          <span id="selectedFileMeta">Accepts PDF bank statements only • Supports password-protected PDFs directly (no Ctrl+P needed)</span>
+        </div>
+        <div class="drop-actions" style="align-items:center;flex-wrap:wrap">
+          <input id="pdfPasswordInput" type="password" placeholder="PDF password (if locked)" autocomplete="off" style="padding:8px 11px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:0.82rem;width:190px" />
+          <button id="browseBtn" class="btn btn-ghost" type="button">Choose PDF</button>
+          <button id="analyzeBtn" class="btn btn-primary" type="button" disabled>
+            Analyze Statement &amp; JSON
+          </button>
+        </div>
+      </div>
+
+      <!-- Loading Progress -->
+      <div id="progressCard" class="progress-card hidden">
+        <div class="spinner"></div>
+        <div class="progress-info">
+          <strong id="progressTitle">Analyzing PDF...</strong>
+          <p id="progressDetail">Running structural forensics and ChatGPT Vision OCR across pages. Please wait...</p>
+        </div>
+      </div>
+
+      <!-- Error Banner -->
+      <div id="errorBanner" class="error-banner hidden"></div>
+    </section>
+
+    <!-- Main Dashboard Results -->
+    <main id="dashboard" class="dashboard hidden">
+      <!-- Tampering / Authenticity Verdict Banner -->
+      <section id="verdictBanner" class="verdict-banner">
+        <div class="verdict-left">
+          <div class="verdict-badge-row">
+            <span id="verdictBadge" class="verdict-badge">AUTHENTIC</span>
+            <span id="reportIdChip" class="chip">BSA-...</span>
+            <span id="docTypeChip" class="chip">BANK_STATEMENT</span>
+            <span id="apiCostChip" class="chip">API Calls: —</span>
+          </div>
+          <h2 id="verdictTitle">Document Authenticity &amp; Tampering Assessment</h2>
+          <p id="verdictSummary" class="verdict-summary"></p>
+        </div>
+        <div class="verdict-right">
+          <div class="risk-meter">
+            <span class="risk-label">Tampering Risk Score</span>
+            <div class="risk-score-value"><span id="riskScoreNum">0</span><small>/100</small></div>
+            <div class="risk-bar-track">
+              <div id="riskBarFill" class="risk-bar-fill" style="width: 0%"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4-Pillar Forensics Strip -->
+      <section class="pillars-grid" id="pillarsGrid"></section>
+
+      <!-- Navigation Tabs -->
+      <nav class="tabs-nav">
+        <button class="tab-btn active" data-tab="overview">Overview &amp; Analytics</button>
+        <button class="tab-btn" data-tab="forensics">Tampering &amp; Validation Checks</button>
+        <button class="tab-btn" data-tab="transactions">Transactions (<span id="txCountTab">0</span>)</button>
+        <button class="tab-btn" data-tab="rag">Ask PDF (RAG)</button>
+        <button class="tab-btn" data-tab="json">JSON Response</button>
+      </nav>
+
+      <!-- TAB 1: Overview & Analytics -->
+      <section id="tab-overview" class="tab-panel active">
+        <div id="accountBanner" class="account-banner"></div>
+        <div id="kpiGrid" class="kpi-grid"></div>
+
+        <!-- General Document section (shown if non-statement or has general fields) -->
+        <div id="generalDocCard" class="card hidden">
+          <div class="card-header">
+            <h3>Extracted Document Data</h3>
+          </div>
+          <div id="generalDocBody"></div>
+        </div>
+
+        <div class="charts-grid">
+          <div class="card">
+            <div class="card-header">
+              <h3>Monthly Credits vs Debits</h3>
+              <span class="card-sub">Cash inflow vs outflow by month</span>
+            </div>
+            <div id="monthlyChart" class="chart-box"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3>End-of-Day Balance Trend</h3>
+              <span class="card-sub">Daily closing balance progression</span>
+            </div>
+            <div id="balanceChart" class="chart-box"></div>
+          </div>
+        </div>
+
+        <div class="charts-grid">
+          <div class="card">
+            <div class="card-header">
+              <h3>Expense Categories</h3>
+              <span class="card-sub">Top debit categories (NEFT, IMPS, UPI separated)</span>
+            </div>
+            <div id="categoryBars" class="bars-list"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3>Payment Channels (NEFT / IMPS / UPI) &amp; Counterparties</h3>
+              <span class="card-sub">Separate inflow &amp; outflow breakdown by transfer mode</span>
+            </div>
+            <div id="channelsAndTop" class="bars-list"></div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <div class="card-header">
+            <h3>Salary Detection &amp; Recurring Income</h3>
+            <span id="salaryStatusChip" class="chip">NONE_IDENTIFIED</span>
+          </div>
+          <div id="salaryDetectionBox" class="bars-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Forensics & Validation Checks -->
+      <section id="tab-forensics" class="tab-panel">
+        <div class="two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>PDF Tampering &amp; Suspicion Findings</h3>
+              <span class="card-sub">Metadata, structure, font &amp; AI visual checks</span>
+            </div>
+            <div id="forensicFindingsList" class="findings-list"></div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3>Mathematical Balance &amp; Reconciliation Checks</h3>
+              <span class="card-sub">Exact ledger equation verification</span>
+            </div>
+            <div id="validationChecksList" class="findings-list"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Risk Indicators, Returns &amp; Obligations</h3>
+            <span class="card-sub">Financial anomalies, bounced charges &amp; EMI signals</span>
+          </div>
+          <div id="riskIndicatorsList" class="findings-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: Transactions -->
+      <section id="tab-transactions" class="tab-panel">
+        <div class="card">
+          <div class="tx-toolbar">
+            <input id="txSearch" type="text" placeholder="Search narration, counterparty, ID..." />
+            <select id="txTypeFilter">
+              <option value="ALL">All Types</option>
+              <option value="CREDIT">Credits Only</option>
+              <option value="DEBIT">Debits Only</option>
+            </select>
+            <select id="txChannelFilter">
+              <option value="ALL">All Channels</option>
+            </select>
+            <select id="txCategoryFilter">
+              <option value="ALL">All Categories</option>
+            </select>
+            <label class="checkbox-inline">
+              <input id="txFlaggedOnly" type="checkbox" />
+              Flagged / Broken Balance Only
+            </label>
+          </div>
+          <div class="table-wrap">
+            <table class="tx-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Date</th>
+                  <th>Narration</th>
+                  <th>Counterparty</th>
+                  <th>Channel</th>
+                  <th>Category</th>
+                  <th class="num">Debit</th>
+                  <th class="num">Credit</th>
+                  <th class="num">Balance</th>
+                  <th>Pg</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="txTableBody"></tbody>
+            </table>
+          </div>
+          <div id="txPagination" class="tx-pagination"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: Ask PDF (RAG) -->
+      <section id="tab-rag" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3>Ask Any Question About This PDF (RAG)</h3>
+              <span class="card-sub">Retrieves only the top relevant PDF chunks (embeddings + BM25 fallback) and answers in 1 compact call</span>
+            </div>
+            <span id="ragIndexChip" class="chip">Chunks indexed: 0</span>
+          </div>
+
+          <div class="rag-suggestions">
+            <button type="button" class="btn btn-ghost btn-sm rag-chip" data-q="Give me a clear summary of this PDF and its key numbers.">Summarize this PDF</button>
+            <button type="button" class="btn btn-ghost btn-sm rag-chip" data-q="Is this PDF edited or suspicious? Explain all forensic or balance findings.">Is this PDF edited/suspicious?</button>
+            <button type="button" class="btn btn-ghost btn-sm rag-chip" data-q="What are the top income sources and top expense categories or destinations?">Top income &amp; expenses</button>
+            <button type="button" class="btn btn-ghost btn-sm rag-chip" data-q="Are there any bounced payments, return charges, or risky patterns?">Any bounces or risks?</button>
+          </div>
+
+          <div id="ragMessages" class="rag-messages">
+            <div class="rag-empty">Ask any question below to query this document using RAG.</div>
+          </div>
+
+          <form id="ragForm" class="rag-form">
+            <input id="ragInput" type="text" placeholder="Ask anything about transactions, balances, tampering checks, or general PDF text..." required />
+            <button id="ragAskBtn" class="btn btn-primary" type="submit">Ask PDF</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- TAB 5: JSON Response -->
+      <section id="tab-json" class="tab-panel">
+        <div class="card">
+          <div class="json-toolbar">
+            <div class="json-mode-btns">
+              <button id="jsonRawBtn" class="btn btn-sm active" type="button">Raw JSON (Highlighted)</button>
+              <button id="jsonTreeBtn" class="btn btn-sm" type="button">Interactive Tree</button>
+            </div>
+            <div class="json-actions">
+              <input id="jsonSearchInput" type="text" placeholder="Filter/highlight key in JSON..." />
+              <button id="copyJsonBtn" class="btn btn-secondary btn-sm" type="button">Copy JSON</button>
+              <button id="downloadJsonBtn" class="btn btn-primary btn-sm" type="button">Download .json</button>
+            </div>
+          </div>
+          <pre id="jsonRawView" class="json-raw"></pre>
+          <div id="jsonTreeView" class="json-tree hidden"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
