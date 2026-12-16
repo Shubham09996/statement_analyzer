@@ -2,4 +2,4 @@
 aptPkgs = ["tesseract-ocr", "libgl1", "libglib2.0-0", "libgomp1"]
 
 [start]
-cmd = "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"
+cmd = "/opt/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"
