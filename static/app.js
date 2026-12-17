@@ -108,7 +108,13 @@
     $("progressCard").classList.remove("hidden");
     $("analyzeBtn").disabled = true;
     $("progressTitle").textContent = `Analyzing ${selectedFile.name}...`;
-    $("progressDetail").textContent = "Inspecting PDF metadata/fonts/overlays, running ChatGPT Vision OCR, and reconciling balances...";
+    const tStart = Date.now();
+    const baseDetail = "Inspecting PDF metadata/fonts/overlays, running OCR extraction, and reconciling balances...";
+    $("progressDetail").textContent = baseDetail;
+    const progressTimer = setInterval(() => {
+      const sec = Math.floor((Date.now() - tStart) / 1000);
+      $("progressDetail").textContent = `${baseDetail} (${sec}s elapsed — large/scanned 6-month PDFs may take 30–90s on first run)`;
+    }, 1000);
 
     try {
       const formData = new FormData();
@@ -133,6 +139,7 @@
     } catch (err) {
       showError(`Analysis Error: ${err.message}`);
     } finally {
+      clearInterval(progressTimer);
       $("progressCard").classList.add("hidden");
       $("analyzeBtn").disabled = false;
     }

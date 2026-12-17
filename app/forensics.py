@@ -110,7 +110,16 @@ def _extract_xmp_software(raw_bytes: bytes) -> Dict[str, str]:
     """Extract CreatorTool / Producer / ModifyDate from embedded XMP XML if present."""
     result: Dict[str, str] = {}
     try:
-        text = raw_bytes.decode("latin-1", errors="ignore")
+        # Avoid decoding multi-MB binary image streams; inspect XMP packet or head/tail slices only
+        x_start = raw_bytes.find(b"<x:xmpmeta")
+        if x_start != -1:
+            x_end = raw_bytes.find(b"</x:xmpmeta>", x_start)
+            xmp_bytes = raw_bytes[x_start : (x_end + 12 if x_end != -1 else x_start + 32768)]
+        elif len(raw_bytes) > 131072:
+            xmp_bytes = raw_bytes[:65536] + b"\n" + raw_bytes[-65536:]
+        else:
+            xmp_bytes = raw_bytes
+        text = xmp_bytes.decode("latin-1", errors="ignore")
         for tag, key in [
             ("xmp:CreatorTool", "xmp_creator_tool"),
             ("pdf:Producer", "xmp_producer"),
@@ -246,7 +255,7 @@ def analyze_pdf_forensics(pdf_bytes: bytes, password: Optional[str] = None) -> D
     fitz_meta = doc.metadata or {}
 
     pypdf_meta: Dict[str, str] = {}
-    if not fitz_meta.get("creator") or not fitz_meta.get("producer"):
+    if not fitz_meta.get("creator") and not fitz_meta.get("producer") and len(pdf_bytes) <= 8 * 1024 * 1024:
         try:
             reader = PdfReader(io.BytesIO(pdf_bytes))
             if reader.metadata:
@@ -421,46 +430,47 @@ def analyze_pdf_forensics(pdf_bytes: bytes, password: Optional[str] = None) -> D
                 patch_image_pages.append({"page": pnum, "patch_count": small_patches})
 
         # Check for white/opaque rectangles overlapping text spans (whiteout tampering)
-        # Use get_cdrawings() for ~5-10x faster extraction and check near-white fills (>0.96)
-        drawings = page.get_cdrawings()
-        opaque_rects: List[Tuple[float, float, float, float]] = []
-        max_w = page.rect.width * 0.85
-        for d in drawings:
-            fill = d.get("fill")
-            if fill and len(fill) == 3 and fill[0] > 0.96 and fill[1] > 0.96 and fill[2] > 0.96:
-                r = d.get("rect")
-                if r:
-                    rw = r[2] - r[0]
-                    rh = r[3] - r[1]
-                    if 8 < rw < max_w and 6 < rh < 60:
-                        opaque_rects.append((r[0], r[1], r[2], r[3]))
+        # Skip drawing extraction on image-only pages with no text spans
+        if spans:
+            drawings = page.get_cdrawings()
+            opaque_rects: List[Tuple[float, float, float, float]] = []
+            max_w = page.rect.width * 0.85
+            for d in drawings:
+                fill = d.get("fill")
+                if fill and len(fill) == 3 and fill[0] > 0.96 and fill[1] > 0.96 and fill[2] > 0.96:
+                    r = d.get("rect")
+                    if r:
+                        rw = r[2] - r[0]
+                        rh = r[3] - r[1]
+                        if 8 < rw < max_w and 6 < rh < 60:
+                            opaque_rects.append((r[0], r[1], r[2], r[3]))
 
-        if opaque_rects and spans:
-            page_hits: List[Dict[str, Any]] = []
-            for ox0, oy0, ox1, oy1 in opaque_rects:
-                for sp in spans:
-                    sx0, sy0, sx1, sy1 = sp["bbox"]
-                    if ox1 <= sx0 or ox0 >= sx1 or oy1 <= sy0 or oy0 >= sy1:
-                        continue
-                    iw = min(ox1, sx1) - max(ox0, sx0)
-                    ih = min(oy1, sy1) - max(oy0, sy0)
-                    s_area = max(1.0, (sx1 - sx0) * (sy1 - sy0))
-                    if (iw * ih) / s_area > 0.45 and len(sp["text"]) >= 2:
-                        page_hits.append(
-                            {
-                                "page": pnum,
-                                "text": sp["text"][:40],
-                                "rect": [round(ox0, 1), round(oy0, 1), round(ox1, 1), round(oy1, 1)],
-                            }
-                        )
+            if opaque_rects:
+                page_hits: List[Dict[str, Any]] = []
+                for ox0, oy0, ox1, oy1 in opaque_rects:
+                    for sp in spans:
+                        sx0, sy0, sx1, sy1 = sp["bbox"]
+                        if ox1 <= sx0 or ox0 >= sx1 or oy1 <= sy0 or oy0 >= sy1:
+                            continue
+                        iw = min(ox1, sx1) - max(ox0, sx0)
+                        ih = min(oy1, sy1) - max(oy0, sy0)
+                        s_area = max(1.0, (sx1 - sx0) * (sy1 - sy0))
+                        if (iw * ih) / s_area > 0.45 and len(sp["text"]) >= 2:
+                            page_hits.append(
+                                {
+                                    "page": pnum,
+                                    "text": sp["text"][:40],
+                                    "rect": [round(ox0, 1), round(oy0, 1), round(ox1, 1), round(oy1, 1)],
+                                }
+                            )
+                            break
+                    if len(page_hits) > 8:
                         break
+                total_raw_whiteout_hits += len(page_hits)
                 if len(page_hits) > 8:
-                    break
-            total_raw_whiteout_hits += len(page_hits)
-            if len(page_hits) > 8:
-                any_page_systemic_white = True
-            elif 1 <= len(page_hits) <= 8:
-                whiteout_hits.extend(page_hits)
+                    any_page_systemic_white = True
+                elif 1 <= len(page_hits) <= 8:
+                    whiteout_hits.extend(page_hits)
 
         # Check for overlapping/duplicate text spans at nearly identical coordinates
         n_spans = len(spans)

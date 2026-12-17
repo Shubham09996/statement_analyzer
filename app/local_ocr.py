@@ -95,7 +95,7 @@ def _get_rapid_ocr():
     with _ENGINE_LOCK:
         if _RAPID_OCR_INSTANCE is None:
             from rapidocr_onnxruntime import RapidOCR
-            _RAPID_OCR_INSTANCE = RapidOCR()
+            _RAPID_OCR_INSTANCE = RapidOCR(use_angle_cls=False)
     return _RAPID_OCR_INSTANCE
 
 
@@ -147,6 +147,10 @@ def _estimate_skew_angle(gray: np.ndarray) -> float:
         h, w = gray.shape[:2]
         if h < 100 or w < 100:
             return 0.0
+        # Downsample large images (~3x) for 9x faster skew estimation
+        if h > 700 or w > 700:
+            gray = gray[::3, ::3]
+            h, w = gray.shape[:2]
         # Invert binary so dark ink becomes foreground
         _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
         # Connect words horizontally into text lines
@@ -321,6 +325,7 @@ def _run_rapidocr_on_bgr(
     page_h: float,
     clip_offset_pt: Tuple[float, float] = (0.0, 0.0),
     clip_size_pt: Optional[Tuple[float, float]] = None,
+    use_cls: bool = False,
 ) -> Tuple[List[Tuple[float, float, float, float, str, float]], float, int, str]:
     """Run RapidOCR (or PaddleOCR / Tesseract fallback) on a BGR image."""
     ih, iw = img_bgr.shape[:2]
@@ -336,7 +341,7 @@ def _run_rapidocr_on_bgr(
 
     try:
         ocr = _get_rapid_ocr()
-        result, _ = ocr(img_bgr)
+        result, _ = ocr(img_bgr, use_cls=use_cls)
         if result:
             for item in result:
                 box, text, score = item[0], item[1], float(item[2])
@@ -458,18 +463,23 @@ def ocr_pdf_pages_local(
                 except Exception:
                     pass
 
-            # Check tilt once on raw image
+            # Check tilt once on raw image; only enable angle classifier if PDF page itself is rotated
+            page_rot = int(getattr(page, "rotation", 0) or 0)
             gray_raw = cv2.cvtColor(bgr_raw, cv2.COLOR_BGR2GRAY)
             skew = _estimate_skew_angle(gray_raw)
             mode_used = "deskew" if abs(skew) >= 0.45 else "raw"
             proc_img = _deskew_bgr(bgr_raw, skew) if abs(skew) >= 0.45 else bgr_raw
 
-            words, mean_conf, low_cnt, engine_used = _run_rapidocr_on_bgr(proc_img, page_w, page_h)
+            words, mean_conf, low_cnt, engine_used = _run_rapidocr_on_bgr(
+                proc_img, page_w, page_h, use_cls=(page_rot != 0)
+            )
 
             # Adaptive quality guard: try CLAHE+denoise only when raw quality is weak or sparse
-            if mean_conf < 0.72 or len(words) < 12:
+            if mean_conf < 0.66 or len(words) < 6:
                 clahe_img, _ = preprocess_bgr_image(bgr_raw, mode="clahe_denoise")
-                w2, mc2, lc2, eng2 = _run_rapidocr_on_bgr(clahe_img, page_w, page_h)
+                w2, mc2, lc2, eng2 = _run_rapidocr_on_bgr(
+                    clahe_img, page_w, page_h, use_cls=(page_rot != 0)
+                )
                 if (len(w2) > len(words) * 1.15) or (mc2 > mean_conf + 0.03 and len(w2) >= len(words) * 0.85):
                     words, mean_conf, low_cnt, engine_used = w2, mc2, lc2, eng2
                     mode_used = "clahe_denoise"

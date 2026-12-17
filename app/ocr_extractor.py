@@ -826,7 +826,7 @@ async def extract_pdf_with_openai_ocr(
                     needs_crop_indices.append(idx)
 
             # Cap crop retries on huge documents so dozens/hundreds of rows don't stall for minutes
-            max_crop_retries = 24
+            max_crop_retries = 12
             if len(needs_crop_indices) > max_crop_retries:
                 needs_crop_indices = needs_crop_indices[:max_crop_retries]
 
