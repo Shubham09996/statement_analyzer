@@ -21,7 +21,9 @@ from app.layout_mapper import (
     classify_pdf_pages_detailed,
     map_unknown_layout_with_openai,
 )
+from app.lending_rules import extract_header_and_branch_text
 from app.local_ocr import (
+    _group_ocr_words_into_lines,
     extract_scanned_summary_and_meta,
     ocr_crop_region_highres,
     ocr_pdf_pages_local,
@@ -44,7 +46,7 @@ from app.table_parser import (
     prepare_unknown_layout_sample,
 )
 
-EXTRACTOR_CACHE_VERSION = "v2_localocr"
+EXTRACTOR_CACHE_VERSION = "v3_header_ifsc"
 
 CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
 
@@ -88,8 +90,8 @@ Return ONLY JSON:
 
 Rules:
 - Convert dates to YYYY-MM-DD and monetary values to plain 2-decimal strings (no commas/symbols).
-- "ifsc" must be the 11-character IFSC code (e.g. "KARB0000666", "SBIN0013235"); "bank_code" is its first 4 letters (e.g. "KARB").
-- "bank_name" is the issuing bank (e.g. "Karnataka Bank", "State Bank of India"), NEVER the branch/customer/college/company address.
+- "ifsc" must be ONLY the account holder's / issuing branch's 11-character IFSC code printed in the statement header, account information, or branch details section (e.g. "KARB0000666", "SBIN0013235"); "bank_code" is its first 4 letters. NEVER extract an IFSC code from transaction descriptions/narrations, UPI references, NEFT/RTGS/IMPS remarks, beneficiary details, or remitter details. Set "ifsc" to null if the issuing branch IFSC is not explicitly printed in the header/account/branch section.
+- "bank_name" is the issuing bank identified from the statement header, bank logo, account information, or branch details (e.g. "Karnataka Bank", "State Bank of India"), NEVER inferred from counterparty IFSC codes in transactions and NEVER the branch/customer/college/company address.
 - Set printed_opening_balance, printed_closing_balance, printed_total_debits, printed_total_credits, printed_debit_count, printed_credit_count to null (NEVER "0.00" or 0) if not explicitly printed. Do NOT put the account number in printed_opening_balance.
 
 {text_block}"""
@@ -117,7 +119,7 @@ Return JSON:
     }}
   ]
 }}
-Rules: Plain 2-decimal strings without commas/symbols. Put null for header fields not shown on a page.
+Rules: Plain 2-decimal strings without commas/symbols. Put null for header fields not shown on a page. For "ifsc" and "bank_name", use ONLY the statement header, account details, or branch details section — NEVER use counterparty/beneficiary/remitter IFSC codes from transaction narrations.
 
 {pages_text_block}"""
 
@@ -150,7 +152,7 @@ Return JSON:
     }}
   ]
 }}
-Rules: Extract every row top-to-bottom. Plain 2-decimal strings without commas/symbols."""
+Rules: Extract every row top-to-bottom. Plain 2-decimal strings without commas/symbols. Identify "bank_name" and "ifsc" ONLY from the statement header, bank logo, account information, or branch details section — NEVER from IFSC codes inside transaction descriptions, UPI/NEFT/IMPS/RTGS narrations, or beneficiary/remitter details. Return null for "ifsc" if no branch/account IFSC is shown in the header/account section."""
 
 
 def _expand_compact_rows(raw_rows: List[Any]) -> List[Dict[str, Any]]:
@@ -334,14 +336,24 @@ async def _extract_header_only_with_openai(
     total_pages: int,
     semaphore: asyncio.Semaphore,
 ) -> Dict[str, Any]:
-    """Single compact ChatGPT call on Page 1 (+ last digital page) to extract header metadata."""
+    """Single compact ChatGPT call on Page 1 (+ last digital page) header/branch/summary sections only."""
     first_p = digital_pages[0]
     last_p = digital_pages[-1] if len(digital_pages) > 1 else None
-    p1_safe = neutralize_prompt_injection(redact_pii_for_ai(first_p["text"][:4500]))
-    parts = [f"=== PAGE {first_p['page_number']} ===\n{p1_safe}"]
+
+    p1_parts = extract_header_and_branch_text(first_p["text"])
+    p1_hdr_only = "\n".join(
+        t for t in (p1_parts["header_text"], p1_parts["branch_text"]) if t
+    ).strip() or first_p["text"][:1500]
+    p1_safe = neutralize_prompt_injection(redact_pii_for_ai(p1_hdr_only[:3000]))
+    parts = [f"=== PAGE {first_p['page_number']} HEADER/BRANCH ===\n{p1_safe}"]
     if last_p and last_p["page_number"] != first_p["page_number"]:
-        pl_safe = neutralize_prompt_injection(redact_pii_for_ai(last_p["text"][:2500]))
-        parts.append(f"=== PAGE {last_p['page_number']} ===\n{pl_safe}")
+        pl_parts = extract_header_and_branch_text(last_p["text"])
+        pl_hdr_only = "\n".join(
+            t for t in (pl_parts["header_text"], pl_parts["branch_text"]) if t
+        ).strip()
+        if pl_hdr_only:
+            pl_safe = neutralize_prompt_injection(redact_pii_for_ai(pl_hdr_only[:2000]))
+            parts.append(f"=== PAGE {last_p['page_number']} SUMMARY/BRANCH ===\n{pl_safe}")
 
     prompt = HEADER_ONLY_PROMPT_TEMPLATE.format(
         total_pages=total_pages,
@@ -697,6 +709,7 @@ async def extract_pdf_with_openai_ocr(
                 page_width=sample["page_width"],
                 fingerprint=sample["fingerprint"],
                 tenant_id=tenant_id,
+                use_cache=use_cache,
             )
             if mapped_layout:
                 if not mapped_layout.get("cache_hit"):
@@ -951,7 +964,11 @@ async def extract_pdf_with_openai_ocr(
             }
             for idx_p, op in enumerate(ocr_pages):
                 pnum = op.page_no
-                raw_lines_text = " ".join(w[4] for w in op.words) if op.words else ""
+                raw_lines_text = (
+                    "\n".join(ln["text"] for ln in _group_ocr_words_into_lines(op.words, y_tol=5.5))
+                    if op.words
+                    else ""
+                )
                 p_txs = sc_tables.get(pnum, [])
                 for t in p_txs:
                     t.pop("_date_period_outlier", None)

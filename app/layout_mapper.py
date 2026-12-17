@@ -551,15 +551,17 @@ async def map_unknown_layout_with_openai(
     page_width: float,
     fingerprint: str,
     tenant_id: Optional[str] = None,
+    use_cache: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """
     Token-minimal fallback for unknown table layouts:
     Sends ONLY PII-redacted header tokens + 3-5 representative row word coordinates
     to OpenAI and caches validated column x-centers by layout fingerprint.
     """
-    cached = load_cached_layout_mapping(fingerprint, tenant_id=tenant_id)
-    if cached and "cols" in cached and "date" in cached["cols"] and "balance" in cached["cols"]:
-        return {**cached, "cache_hit": True, "tokens_used": 0}
+    if use_cache:
+        cached = load_cached_layout_mapping(fingerprint, tenant_id=tenant_id)
+        if cached and "cols" in cached and "date" in cached["cols"] and "balance" in cached["cols"]:
+            return {**cached, "cache_hit": True, "tokens_used": 0}
 
     redacted_samples = []
     for row in sample_lines_with_coords[:5]:

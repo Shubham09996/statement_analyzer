@@ -296,10 +296,210 @@ def test_security_pii_encryption_and_tenants() -> None:
             tmp.unlink()
 
 
+def test_bank_ifsc_header_isolation_and_conflict_checks() -> None:
+    """
+    Regression tests ensuring third-party IFSC codes in transaction narrations
+    (e.g. YESB0000001 across 28 txns in an SBI statement) never override the
+    issuing bank or leak into metadata.ifsc, and conflicting metadata is flagged.
+    """
+    import asyncio
+    from PIL import Image, ImageDraw, ImageFont
+    from app.local_ocr import extract_scanned_summary_and_meta, ocr_pdf_pages_local
+    from app.ocr_extractor import EXTRACTOR_CACHE_VERSION, _cache_path, extract_pdf_with_openai_ocr
+
+    dummy_f = {"source_sha256": "cc" * 32, "page_count": 1, "metadata": {}, "risk_score": 0, "findings": []}
+
+    # 1. SBI statement WITHOUT branch IFSC in header + 28 txns containing YESB0000001 & ICIC0000001
+    #    Even if OpenAI header call mistakenly returned YES BANK / YESB0000001, header text must win.
+    sbi_raw_text = (
+        "STATE BANK OF INDIA\n"
+        "Account Statement\n"
+        "Account Holder: RAHUL VERMA\n"
+        "Account No: 00000038123456789\n"
+        "Branch: CONNAUGHT PLACE, NEW DELHI\n"
+        "Date Description Debit Credit Balance\n"
+        "01/10/2026 NEFT*YESB0000001*RAZORPAY SETTLEMENT 0.00 5000.00 15000.00\n"
+        "02/10/2026 UPI/DR/123456789012/MERCHANT/YESB0000001 500.00 0.00 14500.00\n"
+    )
+    txs_yesb = []
+    bal = Decimal("10000.00")
+    for i in range(28):
+        bal += Decimal("100.00")
+        txs_yesb.append(
+            {
+                "date": f"2026-10-{(i % 28) + 1:02d}",
+                "narration": f"UPI/CR/60000000{i:04d}/GATEWAY/YESB0000001/ICIC0000001",
+                "transaction_type": "CREDIT",
+                "debit": "0.00",
+                "credit": "100.00",
+                "balance": f"{bal:.2f}",
+            }
+        )
+    polluted_ocr = {
+        "extraction_mode": "digital_table_fast",
+        "model_used": "gpt-4o-mini",
+        "api_calls_made": 1,
+        "pages": [
+            {
+                "page_number": 1,
+                "document_type": "BANK_STATEMENT",
+                "raw_text": sbi_raw_text,
+                "header": {
+                    "bank_name": "YES BANK",
+                    "bank_code": "YESB",
+                    "ifsc": "YESB0000001",
+                },
+                "transactions": txs_yesb,
+            }
+        ],
+    }
+    rep_sbi = build_analysis_report(polluted_ocr, dummy_f, "sbi_with_yesb_txs.pdf")
+    assert rep_sbi["metadata"]["bank_name"] == "State Bank of India"
+    assert rep_sbi["metadata"]["bank_code"] == "SBIN"
+    assert rep_sbi["metadata"]["ifsc"] is None
+    assert rep_sbi["metadata"]["field_evidence"]["ifsc"]["source"] == "not_found"
+    assert rep_sbi["metadata"]["field_evidence"]["ifsc"]["confidence"] == 0.0
+    assert rep_sbi["summary"]["bank_name"] == "State Bank of India"
+    assert rep_sbi["overview"]["bank_name"] == "State Bank of India"
+    assert rep_sbi["underwriting_summary"]["bank_name"] == "State Bank of India"
+    assert rep_sbi["underwriting_summary"]["bank_code"] == "SBIN"
+    assert rep_sbi["underwriting_summary"]["ifsc"] is None
+
+    # 2. SBI statement WITH branch IFSC (SBIN0000691) in branch details + third-party IFSCs in transactions
+    sbi_with_ifsc_text = (
+        "STATE BANK OF INDIA\n"
+        "Account Statement\n"
+        "Account No: XXXXXX6789\n"
+        "IFS Code: SBIN0000691\n"
+        "Date Description Debit Credit Balance\n"
+        "01/10/2026 NEFT*YESB0000001*SETTLEMENT 0.00 5000.00 15000.00\n"
+    )
+    ocr_sbi_hdr = {
+        "extraction_mode": "digital_table_fast",
+        "model_used": "gpt-4o-mini",
+        "api_calls_made": 1,
+        "pages": [
+            {
+                "page_number": 1,
+                "document_type": "BANK_STATEMENT",
+                "raw_text": sbi_with_ifsc_text,
+                "header": {"bank_name": "YES BANK", "ifsc": "YESB0000001"},
+                "transactions": txs_yesb,
+            }
+        ],
+    }
+    rep_sbi_ifsc = build_analysis_report(ocr_sbi_hdr, dummy_f, "sbi_branch_ifsc.pdf")
+    assert rep_sbi_ifsc["metadata"]["bank_name"] == "State Bank of India"
+    assert rep_sbi_ifsc["metadata"]["bank_code"] == "SBIN"
+    assert rep_sbi_ifsc["metadata"]["ifsc"] == "SBIN0000691"
+    assert rep_sbi_ifsc["metadata"]["field_evidence"]["ifsc"]["source"] == "header_ifsc"
+
+    # 3. Conflicting header evidence (header states State Bank of India, but header IFSC says YESB0000001)
+    conflict_text = (
+        "STATE BANK OF INDIA\n"
+        "Account Statement\n"
+        "IFSC Code: YESB0000001\n"
+        "Date Description Debit Credit Balance\n"
+        "01/10/2026 UPI/123456/TEST 100.00 0.00 9900.00\n"
+    )
+    conflict_ocr = {
+        "extraction_mode": "digital_table_fast",
+        "model_used": "gpt-4o-mini",
+        "pages": [
+            {
+                "page_number": 1,
+                "document_type": "BANK_STATEMENT",
+                "raw_text": conflict_text,
+                "header": {"bank_name": "State Bank of India", "ifsc": "YESB0000001"},
+                "transactions": [
+                    {"date": "2026-10-01", "narration": "UPI/123456/TEST", "transaction_type": "DEBIT", "debit": "100.00", "credit": "0.00", "balance": "9900.00"}
+                ],
+            }
+        ],
+    }
+    rep_conf = build_analysis_report(conflict_ocr, dummy_f, "conflict.pdf")
+    assert rep_conf["metadata"]["bank_name"] == "State Bank of India"
+    assert rep_conf["metadata"]["bank_code"] == "SBIN"
+    assert rep_conf["validation"]["status"] == "REQUIRES_REVIEW"
+    assert "BANK_METADATA_CONFLICT" in rep_conf["readiness"]["blocking_gates"]
+    assert any(i["code"] == "BANK_METADATA_CONFLICT" for i in rep_conf["validation"]["issues"])
+    assert any(r["code"] == "BANK_METADATA_CONFLICT" for r in rep_conf["risk_indicators"])
+    assert rep_conf["metadata"]["field_evidence"]["bank_name"]["confidence"] < 0.7
+
+    # 4. Scanned PDF local OCR: third-party YESB0000001 inside transaction rows must be ignored
+    tmp_vec = fitz.open()
+    vp = tmp_vec.new_page(width=595, height=842)
+    vp.insert_text((50, 60), "STATE BANK OF INDIA - ACCOUNT STATEMENT", fontsize=14)
+    vp.insert_text((50, 85), "Account No: XXXXXX4321   Branch: MG ROAD", fontsize=10)
+    vp.insert_text((50, 140), "Date         Description                      Debit      Credit     Balance", fontsize=10)
+    vp.insert_text((50, 165), "05/10/2026   NEFT/YESB0000001/GATEWAY         0.00       5000.00    15000.00", fontsize=10)
+    vp.insert_text((50, 185), "06/10/2026   UPI/YESB0000001/PAYEE            1000.00    0.00       14000.00", fontsize=10)
+    pix_sc = vp.get_pixmap(dpi=150, alpha=False)
+    tmp_vec.close()
+    doc_sc = fitz.open()
+    pg = doc_sc.new_page(width=595, height=842)
+    pg.insert_image(pg.rect, stream=pix_sc.tobytes("png"))
+    scanned_bytes = doc_sc.tobytes()
+    doc_sc.close()
+
+    ocr_pages = ocr_pdf_pages_local(scanned_bytes, use_cache=False)
+    sm = extract_scanned_summary_and_meta(ocr_pages)
+    assert sm["metadata"]["ifsc"] is None
+    assert "STATE BANK OF INDIA" in (sm["metadata"]["bank_name"] or "").upper()
+
+    # 5. Stale v2_localocr cache invalidation & use_cache=False bypass
+    import hashlib
+    doc_dig = fitz.open()
+    p_dig = doc_dig.new_page(width=595, height=842)
+    p_dig.insert_text((50, 60), "STATE BANK OF INDIA")
+    p_dig.insert_text((50, 80), "Account No: XXXXXX1111   Period: 01/10/2026 to 31/10/2026")
+    for x, lbl in ((50, "Date"), (140, "Narration"), (340, "Debit"), (420, "Credit"), (500, "Balance")):
+        p_dig.insert_text((x, 140), lbl)
+    bal_d = Decimal("1000.00")
+    for r_i in range(6):
+        y_pos = 165 + r_i * 20
+        bal_d += Decimal("100.00")
+        row_vals = (f"0{r_i + 1}/10/2026", "NEFT/YESB0000001/PAY", "0.00", "100.00", f"{bal_d:.2f}")
+        for x, val in zip((50, 140, 340, 420, 500), row_vals):
+            p_dig.insert_text((x, y_pos), val)
+    dig_bytes = doc_dig.tobytes()
+    doc_dig.close()
+    sha = hashlib.sha256(dig_bytes).hexdigest()
+    cpath = _cache_path(sha, "gpt-4o-mini")
+    orig_env_key = os.environ.pop("OPENAI_API_KEY", None)
+    try:
+        write_secure_json(
+            cpath,
+            {
+                "extractor_version": "v2_localocr",
+                "model_used": "gpt-4o-mini",
+                "page_count": 1,
+                "pages": [{"page_number": 1, "header": {"bank_name": "YES BANK", "ifsc": "YESB0000001"}, "transactions": []}],
+            },
+        )
+        res_fresh = asyncio.run(extract_pdf_with_openai_ocr(dig_bytes, api_key="", model="gpt-4o-mini", use_cache=True))
+        assert res_fresh["cache_hit"] is False
+        assert res_fresh["extractor_version"] == EXTRACTOR_CACHE_VERSION
+        rep_fresh = build_analysis_report(res_fresh, dummy_f, "sbi_fresh.pdf")
+        assert rep_fresh["metadata"]["bank_name"] == "State Bank of India"
+        assert rep_fresh["metadata"]["bank_code"] == "SBIN"
+        assert rep_fresh["metadata"]["ifsc"] is None
+
+        # Even with valid v3 cache present, use_cache=False must perform fresh analysis (cache_hit=False)
+        res_nocache = asyncio.run(extract_pdf_with_openai_ocr(dig_bytes, api_key="", model="gpt-4o-mini", use_cache=False))
+        assert res_nocache["cache_hit"] is False
+    finally:
+        if orig_env_key is not None:
+            os.environ["OPENAI_API_KEY"] = orig_env_key
+        if cpath.exists():
+            cpath.unlink()
+
+
 if __name__ == "__main__":
     test_synthetic_layouts_and_held_out()
     test_mandates_gst_salary_foir_and_quality_gates()
     test_property_based_random_balance_chains()
     test_real_idbi_and_karnataka_regressions()
     test_security_pii_encryption_and_tenants()
+    test_bank_ifsc_header_isolation_and_conflict_checks()
     print("ALL UNIVERSAL P0/P1/P2/P3 SUITE TESTS PASSED!")

@@ -104,9 +104,9 @@ def _paginate_report_transactions(
     return cloned
 
 
-async def _background_rag_index(sha: str, chunks: List[Dict[str, Any]]) -> None:
+async def _background_rag_index(sha: str, chunks: List[Dict[str, Any]], force: bool = False) -> None:
     try:
-        if not load_rag_index(sha):
+        if force or not load_rag_index(sha):
             await asyncio.to_thread(save_rag_index, sha, chunks, None)
     except Exception:
         pass
@@ -244,7 +244,7 @@ async def _run_full_pdf_pipeline(
             raise HTTPException(status_code=400, detail="Please upload a valid bank statement PDF.")
 
         # Offload RAG index disk persistence / embedding to background task so response returns immediately
-        existing_rag = load_rag_index(report["source_sha256"])
+        existing_rag = load_rag_index(report["source_sha256"]) if use_cache else None
         if existing_rag:
             report["metadata"]["rag_chunks_indexed"] = len(existing_rag.get("chunks") or [])
             report["metadata"]["rag_indexing_status"] = "READY_CACHED"
@@ -252,7 +252,7 @@ async def _run_full_pdf_pipeline(
             chunks = build_chunks_from_report(report, ocr_result=ocr_result)
             report["metadata"]["rag_chunks_indexed"] = len(chunks)
             report["metadata"]["rag_indexing_status"] = "BACKGROUND_QUEUED"
-            task = asyncio.create_task(_background_rag_index(report["source_sha256"], chunks))
+            task = asyncio.create_task(_background_rag_index(report["source_sha256"], chunks, not use_cache))
             _BG_TASKS.add(task)
             task.add_done_callback(_BG_TASKS.discard)
         t3 = time.perf_counter()

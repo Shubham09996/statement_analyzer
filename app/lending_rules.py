@@ -140,6 +140,72 @@ IFSC_BANK_REGISTRY: Dict[str, str] = {
     "DBSS": "DBS Bank India",
 }
 
+# Ordered longest/most-specific first so "Union Bank of India" / "State Bank of India"
+# always match before shorter substrings like "Bank of India" or "Indian Bank".
+BANK_HEADER_ALIASES: List[Tuple[str, str, str]] = [
+    (r"\bKOTAK\s+MAHINDRA\s+BANK\b|\bKOTAK\s+BANK\b", "KKBK", "Kotak Mahindra Bank"),
+    (r"\bSTATE\s+BANK\s+OF\s+INDIA\b|\bONLINESBI\b|\bSBI\s+(?:BANK|SAVINGS|CURRENT|ACCOUNT|STATEMENT)\b", "SBIN", "State Bank of India"),
+    (r"\bUNION\s+BANK\s+OF\s+INDIA\b|\bUNION\s+BANK\b", "UBIN", "Union Bank of India"),
+    (r"\bCENTRAL\s+BANK\s+OF\s+INDIA\b", "CBIN", "Central Bank of India"),
+    (r"\bSOUTH\s+INDIAN\s+BANK\b", "SIBL", "South Indian Bank"),
+    (r"\bINDIAN\s+OVERSEAS\s+BANK\b", "IOBA", "Indian Overseas Bank"),
+    (r"\bPUNJAB\s+NATIONAL\s+BANK\b", "PUNB", "Punjab National Bank"),
+    (r"\bPUNJAB\s*(?:&|AND)\s*SIND\s+BANK\b", "PSIB", "Punjab & Sind Bank"),
+    (r"\bBANK\s+OF\s+BARODA\b", "BARB", "Bank of Baroda"),
+    (r"\bBANK\s+OF\s+MAHARASHTRA\b", "MAHB", "Bank of Maharashtra"),
+    (r"\bBANK\s+OF\s+INDIA\b", "BKID", "Bank of India"),
+    (r"\bHDFC\s+BANK\b", "HDFC", "HDFC Bank"),
+    (r"\bICICI\s+BANK\b", "ICIC", "ICICI Bank"),
+    (r"\bAXIS\s+BANK\b", "UTIB", "Axis Bank"),
+    (r"\bCANARA\s+BANK\b", "CNRB", "Canara Bank"),
+    (r"\bIDBI\s+BANK\b", "IBKL", "IDBI Bank"),
+    (r"\bKARNATAKA\s+BANK\b", "KARB", "Karnataka Bank"),
+    (r"\bIDFC\s+FIRST\s+BANK\b|\bIDFC\s+BANK\b", "IDFB", "IDFC FIRST Bank"),
+    (r"\bINDUSIND\s+BANK\b", "INDB", "IndusInd Bank"),
+    (r"\bFEDERAL\s+BANK\b", "FDRL", "Federal Bank"),
+    (r"\bBANDHAN\s+BANK\b", "BDBL", "Bandhan Bank"),
+    (r"\bINDIAN\s+BANK\b", "IDIB", "Indian Bank"),
+    (r"\bYES\s+BANK\b", "YESB", "Yes Bank"),
+    (r"\bUCO\s+BANK\b", "UCBA", "UCO Bank"),
+    (r"\bRBL\s+BANK\b", "RATN", "RBL Bank"),
+    (r"\bKARUR\s+VYSYA\s+BANK\b", "KVBL", "Karur Vysya Bank"),
+    (r"\bTAMILNAD\s+MERCANTILE\s+BANK\b", "TMBL", "Tamilnad Mercantile Bank"),
+    (r"\bCITY\s+UNION\s+BANK\b", "CIUB", "City Union Bank"),
+    (r"\bCSB\s+BANK\b", "CSBK", "CSB Bank"),
+    (r"\bDHANLAXMI\s+BANK\b", "DLXB", "Dhanlaxmi Bank"),
+    (r"\bDCB\s+BANK\b", "DCBL", "DCB Bank"),
+    (r"\bAU\s+SMALL\s+FINANCE\s+BANK\b", "AUBL", "AU Small Finance Bank"),
+    (r"\bEQUITAS\s+SMALL\s+FINANCE\s+BANK\b", "ESFB", "Equitas Small Finance Bank"),
+    (r"\bUJJIVAN\s+SMALL\s+FINANCE\s+BANK\b", "UJVN", "Ujjivan Small Finance Bank"),
+    (r"\bJAMMU\s*(?:&|AND)\s*KASHMIR\s+BANK\b|\bJ\s*&\s*K\s+BANK\b", "JAKA", "Jammu & Kashmir Bank"),
+    (r"\bSARASWAT\s+BANK\b", "SRCB", "Saraswat Bank"),
+    (r"\bSTANDARD\s+CHARTERED(?:\s+BANK)?\b", "SCBL", "Standard Chartered Bank"),
+    (r"\bCITIBANK\b|\bCITI\s+BANK\b", "CITI", "Citibank"),
+    (r"\bHSBC(?:\s+BANK)?\b", "HSBC", "HSBC Bank"),
+    (r"\bDEUTSCHE\s+BANK\b", "DEUT", "Deutsche Bank"),
+    (r"\bDBS\s+BANK\b", "DBSS", "DBS Bank India"),
+    (r"\bAIRTEL\s+PAYMENTS\s+BANK\b", "AIRP", "Airtel Payments Bank"),
+    (r"\bPAYTM\s+PAYMENTS\s+BANK\b", "PYTM", "Paytm Payments Bank"),
+    (r"\bFINO\s+PAYMENTS\s+BANK\b", "FINO", "Fino Payments Bank"),
+    (r"\bJIO\s+PAYMENTS\s+BANK\b", "JIOP", "Jio Payments Bank"),
+]
+
+_IFSC_CODE_RE = re.compile(r"\b([A-Z]{4}0[A-Z0-9]{6})\b")
+_LABELED_IFSC_RE = re.compile(
+    r"(?:IFS\s*Code|IFSC\s*(?:Code|No\.?)?|RTGS\s*/?\s*NEFT\s*IFSC(?:\s*Code)?)\s*[:\-=]?\s*([A-Z]{4}0[A-Z0-9]{6})\b",
+    re.IGNORECASE,
+)
+_TX_ROW_HINT_RE = re.compile(
+    r"(?:^\s*(?:\d+\s+)?(?:\d{1,2}[-/\s](?:\d{1,2}|[A-Za-z]{3,9})[-/\s]\d{2,4}|\d{4}[-/]\d{2}[-/]\d{2})\b)"
+    r"|(?:\b(?:UPI|NEFT|IMPS|RTGS|ACH|NACH|ECS|BY\s+TRANSFER|TO\s+TRANSFER|MB:|IB:|PCD/)\b.*[\d,]+\.\d{2})",
+    re.IGNORECASE,
+)
+_TABLE_HDR_RE = re.compile(
+    r"(?:\b(?:txn|tran|trans|transaction|post|posting)?\s*date\b.*\b(?:description|narration|particulars|remarks|details|debit|withdrawal|credit|deposit|balance)\b)"
+    r"|(?:\b(?:withdrawal|debit)\b.*\b(?:deposit|credit)\b.*\bbalance\b)",
+    re.IGNORECASE,
+)
+
 CANONICAL_LENDER_REGISTRY: List[Tuple[Tuple[str, ...], str]] = [
     (("BAJAJ FINANCE", "BAJAJ FIN", "BFL"), "Bajaj Finance Ltd"),
     (("AKARA CAPITAL", "AKARACAPITAL"), "Akara Capital Advisors (Stashfin)"),
@@ -274,82 +340,381 @@ def normalize_merchant_name(narration: str, counterparty: Optional[str]) -> Opti
     return None
 
 
+def _is_tx_narration_line(line: str) -> bool:
+    """Return True when a text line looks like a transaction row or payment narration."""
+    s = (line or "").strip()
+    if not s:
+        return False
+    if _TX_ROW_HINT_RE.search(s):
+        return True
+    u = s.upper()
+    if any(tok in u for tok in ("UPI/", "UPI:", "IMPS/", "IMPS-", "NEFT-", "NEFT/", "NEFT CR-", "NEFT DR-", "RTGS-", "RTGS/", "ACHINW", "NACH/", "BENEFICIARY", "REMITTER")):
+        if not re.search(r"(?:RTGS\s*/?\s*NEFT\s*IFSC|BRANCH\s*IFSC|IFSC\s*CODE)", u):
+            return True
+    return False
+
+
+def extract_header_and_branch_text(raw_text: str) -> Dict[str, str]:
+    """
+    Separate statement text into:
+      - header_text: Account/bank header lines before the transaction table
+      - branch_text: Non-transaction branch/summary/footer lines (e.g. after End of Statement)
+      - transaction_text: Lines inside the transaction table / transaction rows
+    Works cleanly on both multi-line digital text and single-line OCR text.
+    """
+    text = (raw_text or "").strip()
+    if not text:
+        return {"header_text": "", "branch_text": "", "transaction_text": ""}
+
+    if "\n" not in text:
+        # Single-line OCR text: split before table header or first transaction-row date+amount
+        cut_pos = len(text)
+        m_tbl = _TABLE_HDR_RE.search(text)
+        if m_tbl:
+            cut_pos = min(cut_pos, m_tbl.start())
+        m_tx = re.search(
+            r"\b(?:\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4})\b[^.\n]{0,120}\b[\d,]+\.\d{2}\b",
+            text,
+        )
+        if m_tx:
+            # Make sure we don't cut inside "Statement Period: 01 Oct 2026 - 31 Oct 2026"
+            prefix_snip = text[max(0, m_tx.start() - 35) : m_tx.start()].lower()
+            if not any(k in prefix_snip for k in ("period", "statement", "from", "date:")):
+                cut_pos = min(cut_pos, m_tx.start())
+        hdr_part = text[:cut_pos].strip()
+        tx_part = text[cut_pos:].strip()
+        branch_part = ""
+        m_end = re.search(r"\b(?:End\s+of\s+Statement|Account\s+Summary|Statement\s+Summary|Branch\s+Address)\b", tx_part, re.IGNORECASE)
+        if m_end:
+            branch_part = tx_part[m_end.start() :].strip()
+            tx_part = tx_part[: m_end.start()].strip()
+        return {"header_text": hdr_part, "branch_text": branch_part, "transaction_text": tx_part}
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    header_lines: List[str] = []
+    branch_lines: List[str] = []
+    tx_lines: List[str] = []
+
+    in_tx_table = False
+    in_post_footer = False
+    for ln in lines:
+        low = ln.lower()
+        if not in_tx_table:
+            if _TABLE_HDR_RE.search(ln) or _is_tx_narration_line(ln):
+                in_tx_table = True
+                tx_lines.append(ln)
+            else:
+                header_lines.append(ln)
+            continue
+
+        if any(mk in low for mk in ("end of statement", "account summary", "statement summary", "branch address", "branch details", "home branch")):
+            in_post_footer = True
+
+        if in_post_footer and not _is_tx_narration_line(ln):
+            branch_lines.append(ln)
+        else:
+            tx_lines.append(ln)
+
+    return {
+        "header_text": "\n".join(header_lines),
+        "branch_text": "\n".join(branch_lines),
+        "transaction_text": "\n".join(tx_lines),
+    }
+
+
+def _match_bank_from_header_text(text: str) -> Tuple[Optional[str], Optional[str]]:
+    """Identify canonical (bank_code, bank_name) from statement header/branch text only."""
+    if not text:
+        return None, None
+    norm = re.sub(r"\s+", " ", text).strip()
+    # Check both normal spacing and CamelCase/glued OCR spacing (e.g. KotakMahindraBank)
+    spaced_camel = re.sub(r"([a-z])([A-Z])", r"\1 \2", norm)
+    for hay in (norm.upper(), spaced_camel.upper()):
+        for pat, bcode, bname in BANK_HEADER_ALIASES:
+            if re.search(pat, hay, re.IGNORECASE):
+                return bcode, bname
+    # Also match glued uppercase OCR strings (e.g. "STATEBANKOFINDIA") longest-first
+    compact = re.sub(r"[^A-Z0-9]", "", norm.upper())
+    if compact:
+        for _, bcode, bname in BANK_HEADER_ALIASES:
+            compact_name = re.sub(r"[^A-Z0-9]", "", bname.upper())
+            if len(compact_name) >= 7 and compact_name in compact:
+                return bcode, bname
+    return None, None
+
+
+def _extract_header_ifscs(header_text: str, branch_text: str) -> List[Tuple[str, str]]:
+    """Extract (ifsc, source_label) strictly from header and branch sections, never transactions."""
+    found: List[Tuple[str, str]] = []
+    seen: set = set()
+    for block_txt, lbl_src, raw_src in (
+        (header_text, "header_ifsc", "header_ifsc"),
+        (branch_text, "branch_details_ifsc", "branch_details_ifsc"),
+    ):
+        if not block_txt:
+            continue
+        for ln in block_txt.splitlines():
+            if _is_tx_narration_line(ln):
+                continue
+            for m in _LABELED_IFSC_RE.finditer(ln.upper()):
+                code = m.group(1).upper()
+                if code not in seen:
+                    seen.add(code)
+                    found.append((code, lbl_src))
+        for ln in block_txt.splitlines():
+            if _is_tx_narration_line(ln):
+                continue
+            for m in _IFSC_CODE_RE.finditer(ln.upper()):
+                code = m.group(1).upper()
+                if code not in seen:
+                    seen.add(code)
+                    found.append((code, raw_src))
+    return found
+
+
 def normalize_bank_metadata(
     merged_header: Dict[str, Any],
     pages: List[Dict[str, Any]],
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
-    Canonicalize bank_name, bank_code, and ifsc using RBI 11-char IFSC codes, fix swapped
-    fields (e.g. Karnataka Bank KARB0000666), and return field-level evidence & confidence.
+    Canonicalize bank_name, bank_code, and ifsc using verified statement header /
+    account-info / branch-details evidence ONLY. Never promotes IFSC codes from
+    transaction narrations, beneficiary/remitter remarks, or UPI/NEFT/IMPS strings.
+    Flags conflicting bank vs IFSC evidence for review instead of silently misattributing.
     """
-    ifsc_re = re.compile(r"\b([A-Z]{4}0[A-Z0-9]{6})\b")
     raw_ifsc = (merged_header.get("ifsc") or "").strip().upper()
     raw_code = (merged_header.get("bank_code") or "").strip().upper()
     raw_name = (merged_header.get("bank_name") or "").strip()
 
-    ifsc_val: Optional[str] = None
-    ifsc_source = "header_ifsc"
-    m = ifsc_re.search(raw_ifsc)
-    if m:
-        ifsc_val = m.group(1)
-    elif ifsc_re.search(raw_code):
-        ifsc_val = ifsc_re.search(raw_code).group(1)  # type: ignore[union-attr]
-        ifsc_source = "header_bank_code_swapped"
-    elif ifsc_re.search(raw_name.upper()):
-        ifsc_val = ifsc_re.search(raw_name.upper()).group(1)  # type: ignore[union-attr]
-        ifsc_source = "header_bank_name"
-    else:
-        for p in pages[:2]:
-            txt = (p.get("raw_text") or p.get("ocr_text") or "").upper()
-            m_txt = ifsc_re.search(txt)
-            if m_txt:
-                ifsc_val = m_txt.group(1)
-                ifsc_source = f"page_{p.get('page_number', 1)}_text"
-                break
+    # 1. Partition page texts into header/branch sections vs transaction narrations
+    header_chunks: List[str] = []
+    branch_chunks: List[str] = []
+    tx_ifscs: set = set()
 
-    bank_code = ifsc_val[:4] if ifsc_val else (raw_code if len(raw_code) == 4 and raw_code.isalpha() else None)
-    canonical_bank = IFSC_BANK_REGISTRY.get(bank_code or "")
+    for idx, p in enumerate(pages or []):
+        txt = (p.get("raw_text") or p.get("ocr_text") or "").strip()
+        if txt:
+            parts = extract_header_and_branch_text(txt)
+            if idx == 0 and parts["header_text"]:
+                header_chunks.append(parts["header_text"])
+            elif idx == len(pages) - 1 and parts["header_text"]:
+                # Include top/summary block of last page only if non-transactional
+                non_tx_hdr = "\n".join(
+                    ln for ln in parts["header_text"].splitlines() if not _is_tx_narration_line(ln)
+                )
+                if non_tx_hdr:
+                    branch_chunks.append(non_tx_hdr)
+            if parts["branch_text"]:
+                branch_chunks.append(parts["branch_text"])
+            if parts["transaction_text"]:
+                for m in _IFSC_CODE_RE.finditer(parts["transaction_text"].upper()):
+                    tx_ifscs.add(m.group(1).upper())
 
+        for tx in p.get("transactions") or []:
+            nar = str(tx.get("narration") or tx.get("original_narration") or "").upper()
+            for m in _IFSC_CODE_RE.finditer(nar):
+                tx_ifscs.add(m.group(1).upper())
+
+    header_text_all = "\n".join(header_chunks).strip()
+    branch_text_all = "\n".join(branch_chunks).strip()
+    header_scope_text = f"{header_text_all}\n{branch_text_all}".strip()
+    has_page_text = bool(header_scope_text)
+
+    header_ifscs = _extract_header_ifscs(header_text_all, branch_text_all)
+    header_ifsc_map = {code: src for code, src in header_ifscs}
+
+    # 2. Identify issuing bank name from header text & raw_name
     bad_name_markers = (
         "GROUP OF", "INST", "INSTITUTE", "UNIVERSITY", "COLLEGE", "EDUCATIONAL",
         "PRIVATE LIMITED", "PVT LTD", "LIMITED", "BRANCH", "ROAD", "CROSS",
         "NAGAR", "LAYOUT", "FLOOR", "STREET",
     )
+    shorthand_alias_map = {
+        "SBI": ("SBIN", "State Bank of India"),
+        "HDFC": ("HDFC", "HDFC Bank"),
+        "ICICI": ("ICIC", "ICICI Bank"),
+        "BOB": ("BARB", "Bank of Baroda"),
+        "PNB": ("PUNB", "Punjab National Bank"),
+        "UNION": ("UBIN", "Union Bank of India"),
+        "KARNATAKA": ("KARB", "Karnataka Bank"),
+        "KOTAK": ("KKBK", "Kotak Mahindra Bank"),
+        "AXIS": ("UTIB", "Axis Bank"),
+        "YES": ("YESB", "Yes Bank"),
+    }
+    raw_name_u = raw_name.upper()
     is_raw_name_suspect = (
         not raw_name
         or len(raw_name) < 4
-        or raw_name.upper() in ("UNKNOWN", "UNKNOWN BANK", "NULL", "NONE", "KARNATAKA", "SBI", "HDFC", "ICICI", "BOB", "UNION")
-        or any(mk in raw_name.upper() for mk in bad_name_markers)
+        or raw_name_u in ("UNKNOWN", "UNKNOWN BANK", "NULL", "NONE")
+        or raw_name_u in shorthand_alias_map
+        or any(mk in raw_name_u for mk in bad_name_markers)
     )
 
-    if canonical_bank and (is_raw_name_suspect or canonical_bank.upper() not in raw_name.upper()):
-        # Prefer authoritative IFSC-backed bank name when raw name looks like customer/address or incomplete shorthand
-        if is_raw_name_suspect or (bank_code and bank_code not in ("SBIN",) and raw_name.upper() != canonical_bank.upper()):
-            bank_name = canonical_bank
-            bank_name_src = f"ifsc_registry:{bank_code}"
-            bank_name_conf = 0.98
+    hdr_txt_code, hdr_txt_bank = _match_bank_from_header_text(header_scope_text)
+    raw_matched_code, raw_matched_bank = _match_bank_from_header_text(raw_name)
+    if not raw_matched_code and raw_name_u in shorthand_alias_map and len(raw_name_u) <= 5:
+        # Handle explicit shorthand like "SBI" when not polluted
+        raw_matched_code, raw_matched_bank = shorthand_alias_map[raw_name_u]
+
+    # 3. Inspect candidate IFSC from merged_header (never trusting transaction IFSCs)
+    cand_ifsc: Optional[str] = None
+    cand_ifsc_src = "header_ifsc"
+    m_raw = _IFSC_CODE_RE.search(raw_ifsc)
+    if m_raw:
+        cand_ifsc = m_raw.group(1).upper()
+        cand_ifsc_src = "header_ifsc"
+    else:
+        m_code = _IFSC_CODE_RE.search(raw_code)
+        if m_code:
+            cand_ifsc = m_code.group(1).upper()
+            cand_ifsc_src = "header_bank_code_swapped"
         else:
+            m_nm = _IFSC_CODE_RE.search(raw_name_u)
+            if m_nm:
+                cand_ifsc = m_nm.group(1).upper()
+                cand_ifsc_src = "header_bank_name"
+
+    ifsc_val: Optional[str] = None
+    ifsc_source = "not_found"
+    rejected_tx_ifsc: Optional[str] = None
+    conflict_reasons: List[str] = []
+
+    if has_page_text:
+        if cand_ifsc and cand_ifsc in header_ifsc_map:
+            ifsc_val = cand_ifsc
+            ifsc_source = header_ifsc_map[cand_ifsc] if cand_ifsc_src == "header_ifsc" else cand_ifsc_src
+        elif header_ifscs:
+            # Prefer a header IFSC matching the header bank if multiple appear
+            preferred = next(
+                ((c, s) for c, s in header_ifscs if hdr_txt_code and c[:4] == hdr_txt_code),
+                header_ifscs[0],
+            )
+            ifsc_val, ifsc_source = preferred
+            if cand_ifsc and cand_ifsc != ifsc_val and cand_ifsc in tx_ifscs:
+                rejected_tx_ifsc = cand_ifsc
+        elif cand_ifsc:
+            # Header text exists, but cand_ifsc is NOT in the header/branch section!
+            # Reject transaction-level or hallucinated IFSCs completely.
+            rejected_tx_ifsc = cand_ifsc
+            ifsc_val = None
+            ifsc_source = "not_found"
+    else:
+        # No raw page text available (e.g. structured/unit-test header dict):
+        if cand_ifsc:
+            if cand_ifsc in tx_ifscs and (
+                (raw_matched_code and cand_ifsc[:4] != raw_matched_code) or not raw_matched_code
+            ):
+                rejected_tx_ifsc = cand_ifsc
+                ifsc_val = None
+                ifsc_source = "not_found"
+            else:
+                ifsc_val = cand_ifsc
+                ifsc_source = cand_ifsc_src
+
+    # 4. Resolve final bank_name and bank_code with strict header precedence & conflict check
+    ifsc_prefix = ifsc_val[:4] if ifsc_val else None
+    ifsc_canonical_bank = IFSC_BANK_REGISTRY.get(ifsc_prefix or "")
+
+    # Effective header bank identity: verified page header text beats LLM raw_name when raw_name was polluted
+    eff_hdr_code = hdr_txt_code or (raw_matched_code if not is_raw_name_suspect else None)
+    eff_hdr_bank = hdr_txt_bank or (raw_matched_bank if not is_raw_name_suspect else None)
+
+    if hdr_txt_bank and raw_matched_bank and hdr_txt_code != raw_matched_code:
+        # OpenAI / header dict bank_name contradicted the actual PDF header text (e.g., LLM hallucinated YES BANK on SBI statement)
+        if not (rejected_tx_ifsc and raw_matched_code == rejected_tx_ifsc[:4]):
+            conflict_reasons.append(
+                f"Header text bank '{hdr_txt_bank}' differs from extracted bank_name '{raw_name}'."
+            )
+
+    bank_metadata_conflict = False
+    if eff_hdr_code and ifsc_val and ifsc_prefix != eff_hdr_code:
+        # Conflict between header bank name and IFSC prefix!
+        # NEVER allow conflicting IFSC to override a valid header bank name.
+        bank_metadata_conflict = True
+        conflict_reasons.append(
+            f"Issuing bank '{eff_hdr_bank}' ({eff_hdr_code}) conflicts with IFSC '{ifsc_val}' ({ifsc_canonical_bank or ifsc_prefix})."
+        )
+        if ifsc_val not in header_ifsc_map and has_page_text:
+            ifsc_val = None
+            ifsc_source = "not_found"
+        elif not has_page_text and ifsc_val in tx_ifscs:
+            ifsc_val = None
+            ifsc_source = "not_found"
+
+    # Choose bank_name, bank_code, source & confidence
+    if hdr_txt_bank:
+        bank_name = hdr_txt_bank if (is_raw_name_suspect or (raw_matched_code and raw_matched_code != hdr_txt_code) or hdr_txt_bank.upper() not in raw_name_u) else raw_name
+        # Preserve original casing like "HDFC BANK" when raw_name already matches hdr_txt_bank
+        if raw_name and not is_raw_name_suspect and raw_matched_code == hdr_txt_code and hdr_txt_bank.upper() in raw_name_u:
             bank_name = raw_name
-            bank_name_src = "statement_header"
-            bank_name_conf = 0.92
+        bank_code = hdr_txt_code
+        bank_name_src = "statement_header"
+        bank_name_conf = 0.55 if bank_metadata_conflict else 0.95
     elif raw_name and not is_raw_name_suspect:
         bank_name = raw_name
+        bank_code = raw_matched_code or (ifsc_prefix if not bank_metadata_conflict else None) or (
+            raw_code if len(raw_code) == 4 and raw_code.isalpha() and (not rejected_tx_ifsc or raw_code != rejected_tx_ifsc[:4]) else None
+        )
         bank_name_src = "statement_header"
-        bank_name_conf = 0.9
+        bank_name_conf = 0.55 if bank_metadata_conflict else 0.9
+    elif ifsc_canonical_bank and not bank_metadata_conflict:
+        bank_name = ifsc_canonical_bank
+        bank_code = ifsc_prefix
+        bank_name_src = f"ifsc_registry:{bank_code}"
+        bank_name_conf = 0.98
     else:
-        bank_name = canonical_bank or raw_name or "Unknown Bank"
-        bank_name_src = "fallback" if bank_name == "Unknown Bank" else "statement_header"
-        bank_name_conf = 0.4 if bank_name == "Unknown Bank" else 0.85
+        # Generic header bank fallback when raw_name was missing/suspect and no IFSC existed
+        generic_bank_m = re.search(
+            r"\b([A-Z][A-Za-z&.\s]{2,35}\bBANK(?:\s+(?:LTD|LIMITED|OF\s+INDIA))?)\b",
+            header_scope_text,
+            re.IGNORECASE,
+        ) if header_scope_text else None
+        generic_cand = generic_bank_m.group(1).strip() if generic_bank_m else None
+        if generic_cand and "STATEMENT" not in generic_cand.upper():
+            bank_name = generic_cand
+            bank_code = None
+            bank_name_src = "statement_header"
+            bank_name_conf = 0.82
+        else:
+            bank_name = raw_matched_bank or raw_name or "Unknown Bank"
+            bank_code = raw_matched_code or (raw_code if len(raw_code) == 4 and raw_code.isalpha() and (not rejected_tx_ifsc or raw_code != rejected_tx_ifsc[:4]) else None)
+            bank_name_src = "fallback" if bank_name == "Unknown Bank" else "statement_header"
+            bank_name_conf = 0.4 if bank_name == "Unknown Bank" else 0.85
+
+    if conflict_reasons and not bank_metadata_conflict:
+        bank_metadata_conflict = True
+        bank_name_conf = min(bank_name_conf, 0.55)
+
+    ifsc_conf = 0.0
+    if ifsc_val:
+        if bank_metadata_conflict:
+            ifsc_conf = 0.45
+        elif ifsc_source in ("header_ifsc", "branch_details_ifsc", "header_bank_code_swapped"):
+            ifsc_conf = 0.98
+        else:
+            ifsc_conf = 0.85
+
+    detection_method = "header_conflict_flagged" if bank_metadata_conflict else (
+        f"{bank_name_src}+ifsc_registry" if ifsc_val and IFSC_BANK_REGISTRY.get(ifsc_val[:4]) else bank_name_src
+    )
 
     normalized = dict(merged_header)
     normalized["ifsc"] = ifsc_val
     normalized["bank_code"] = bank_code
     normalized["bank_name"] = bank_name
+    normalized["_bank_metadata_conflict"] = bank_metadata_conflict
+    normalized["_bank_metadata_conflict_reason"] = "; ".join(conflict_reasons) if conflict_reasons else None
+    normalized["_rejected_tx_ifsc"] = rejected_tx_ifsc
+    normalized["_bank_detection_method"] = detection_method
 
     evidence = {
         "bank_name": {"value": bank_name, "confidence": bank_name_conf, "source": bank_name_src},
-        "ifsc": {"value": ifsc_val, "confidence": 0.98 if ifsc_val else 0.0, "source": ifsc_source if ifsc_val else "not_found"},
-        "bank_code": {"value": bank_code, "confidence": 0.98 if bank_code else 0.0, "source": "ifsc_prefix" if ifsc_val else "header"},
+        "ifsc": {"value": ifsc_val, "confidence": ifsc_conf, "source": ifsc_source if ifsc_val else "not_found"},
+        "bank_code": {
+            "value": bank_code,
+            "confidence": (0.55 if bank_metadata_conflict else 0.98) if bank_code else 0.0,
+            "source": "ifsc_prefix" if (ifsc_val and not bank_metadata_conflict) else ("header_bank_name" if bank_code else "not_found"),
+        },
         "account_holder_name": {
             "value": merged_header.get("account_holder_name"),
             "confidence": 0.9 if merged_header.get("account_holder_name") else 0.0,

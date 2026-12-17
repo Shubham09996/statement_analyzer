@@ -286,6 +286,9 @@ def build_analysis_report(
             if sv is not None and not merged_header.get(sk):
                 merged_header[sk] = sv
 
+    bank_metadata_conflict = bool(merged_header.get("_bank_metadata_conflict"))
+    bank_conflict_reason = merged_header.get("_bank_metadata_conflict_reason")
+    bank_detection_method = merged_header.get("_bank_detection_method") or "openai_hybrid+ifsc_registry"
     account_holder = merged_header.get("account_holder_name")
     currency = merged_header.get("currency") or "INR"
     bank_name = merged_header.get("bank_name") or "Unknown Bank"
@@ -629,9 +632,33 @@ def build_analysis_report(
             "actual": len(dual_pos_txs) + len(dir_mismatch_txs),
             "message": "" if (not dual_pos_txs and not dir_mismatch_txs) else f"Dual/direction mismatch IDs: {(dual_pos_txs + dir_mismatch_txs)[:5]}",
         },
+        {
+            "name": "bank_metadata_consistency",
+            "status": "FAILED" if bank_metadata_conflict else "PASSED",
+            "passed": not bank_metadata_conflict,
+            "expected": "Consistent header bank name and branch IFSC",
+            "actual": bank_conflict_reason or f"{bank_name} ({bank_code or 'NO_CODE'})",
+            "message": bank_conflict_reason or "",
+        },
     ]
 
     validation_issues: List[Dict[str, Any]] = []
+    if bank_metadata_conflict:
+        validation_issues.append(
+            {
+                "code": "BANK_METADATA_CONFLICT",
+                "severity": "MEDIUM",
+                "message": bank_conflict_reason or "Conflicting issuing bank name and IFSC metadata detected; manual review required.",
+                "transaction_ids": [],
+                "page": 1,
+                "details": {
+                    "bank_name": bank_name,
+                    "bank_code": bank_code,
+                    "ifsc": merged_header.get("ifsc"),
+                    "rejected_tx_ifsc": merged_header.get("_rejected_tx_ifsc"),
+                },
+            }
+        )
     if sanitized_open_warning:
         validation_issues.append(
             {
@@ -1752,6 +1779,24 @@ def build_analysis_report(
                 "limitations": [],
             }
         )
+    if bank_metadata_conflict:
+        risk_indicators.append(
+            {
+                "code": "BANK_METADATA_CONFLICT",
+                "severity": "MEDIUM",
+                "title": "Conflicting bank identification metadata",
+                "description": bank_conflict_reason or "Conflicting bank name and IFSC signals detected in statement metadata.",
+                "evidence": [
+                    {
+                        "bank_name": bank_name,
+                        "bank_code": bank_code,
+                        "ifsc": merged_header.get("ifsc"),
+                    }
+                ],
+                "confidence": 0.55,
+                "limitations": ["Review issuing bank name and home branch IFSC against the original statement header."],
+            }
+        )
     if dup_groups_filtered:
         risk_indicators.append(
             {
@@ -1862,6 +1907,8 @@ def build_analysis_report(
         blocking_gates.append("PRINTED_CREDIT_TOTAL_MISMATCH")
     if bounce_status == "INSUFFICIENT_EVIDENCE":
         blocking_gates.append("INSUFFICIENT_BOUNCE_COVERAGE")
+    if bank_metadata_conflict:
+        blocking_gates.append("BANK_METADATA_CONFLICT")
 
     chain_break_rate = len(chain_breaks) / max(1, links_checked)
     severe_chain_failure = (len(chain_breaks) >= 3 and chain_break_rate > 0.15)
@@ -1961,7 +2008,7 @@ def build_analysis_report(
             "layout_meta": ocr_result.get("layout_meta", {}),
             "bank_name": bank_name,
             "bank_code": bank_code,
-            "bank_detection_method": "openai_hybrid+ifsc_registry",
+            "bank_detection_method": bank_detection_method,
             "ifsc": merged_header.get("ifsc"),
             "branch": merged_header.get("branch"),
             "account_holder_name": account_holder,
@@ -2040,7 +2087,7 @@ def build_analysis_report(
             },
         },
         "validation": {
-            "status": "VERIFIED" if reconciled else "FAILED",
+            "status": "REQUIRES_REVIEW" if bank_metadata_conflict else ("VERIFIED" if reconciled else "FAILED"),
             "reconciled": reconciled,
             "verification_strength": verification_strength,
             "opening_balance": _fmt(opening_bal),

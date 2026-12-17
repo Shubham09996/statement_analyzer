@@ -638,23 +638,53 @@ def extract_scanned_summary_and_meta(
         "account_open_date": None,
     }
 
-    # --- 1. Metadata scan (focus on page 1 and last page) ---
+    # --- 1. Metadata scan (header/account-info/branch sections only; NEVER transaction narrations) ---
     if ocr_pages:
+        from app.lending_rules import (
+            _extract_header_ifscs,
+            _match_bank_from_header_text,
+            extract_header_and_branch_text,
+        )
+
         p1_lines = _group_ocr_words_into_lines(ocr_pages[0].words, y_tol=5.5)
         full_p1 = "\n".join(ln["text"] for ln in p1_lines)
-        full_p1_norm = re.sub(r"(?i)(^|[\s/\-]|\d{2})0ct(?=$|[\s/\-]|\d{2,4})", r"\1Oct", full_p1)
+        p1_parts = extract_header_and_branch_text(full_p1)
+        p1_hdr_text = p1_parts["header_text"] or "\n".join(ln["text"] for ln in p1_lines[:15])
+        p1_branch_text = p1_parts["branch_text"]
 
-        ifsc_m = re.search(r"IFSC\s*(?:Code)?\s*[:\-]?\s*([A-Z]{4}0[A-Z0-9]{6})\b", full_p1, re.IGNORECASE)
-        if not ifsc_m:
-            ifsc_m = re.search(r"\b([A-Z]{4}0[A-Z0-9]{6})\b", full_p1)
-        if ifsc_m:
-            meta["ifsc"] = ifsc_m.group(1).upper()
+        last_branch_text = ""
+        if len(ocr_pages) > 1:
+            last_lines = _group_ocr_words_into_lines(ocr_pages[-1].words, y_tol=5.5)
+            last_parts = extract_header_and_branch_text("\n".join(ln["text"] for ln in last_lines))
+            last_branch_text = "\n".join(
+                t for t in (last_parts["header_text"], last_parts["branch_text"]) if t
+            )
+
+        hdr_scope = "\n".join(t for t in (p1_hdr_text, p1_branch_text, last_branch_text) if t)
+        hdr_scope_norm = re.sub(r"(?i)(^|[\s/\-]|\d{2})0ct(?=$|[\s/\-]|\d{2,4})", r"\1Oct", hdr_scope)
+
+        # Match bank name from header/logo text FIRST before falling back to IFSC
+        _, hdr_bank_name = _match_bank_from_header_text(hdr_scope)
+        if not hdr_bank_name:
+            bank_m = re.search(r"\b([A-Z][A-Z\s&]{2,30}\bBANK(?:\s+(?:LTD|LIMITED|OF\s+INDIA))?)\b", p1_hdr_text)
+            if bank_m and "STATEMENT" not in bank_m.group(1).upper():
+                hdr_bank_name = bank_m.group(1).strip()
+
+        hdr_ifscs = _extract_header_ifscs(p1_hdr_text, "\n".join(t for t in (p1_branch_text, last_branch_text) if t))
+        if hdr_ifscs:
+            # Prefer an IFSC matching the header bank if multiple appear in header/branch
+            hdr_bcode, _ = _match_bank_from_header_text(hdr_scope)
+            chosen_ifsc = next(
+                (c for c, _ in hdr_ifscs if hdr_bcode and c[:4] == hdr_bcode),
+                hdr_ifscs[0][0],
+            )
+            meta["ifsc"] = chosen_ifsc
 
         # Period: Statement From : DD/MM/YYYY To : DD/MM/YYYY or standalone '01 Oct2026-31Oct2026'
         per_m = re.search(
             r"(?:From|Period)\s*[:\-]?\s*(\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}|\d{1,2}\s*[A-Za-z]{3,9}\s*\d{2,4})"
             r"\s*(?:To|to|-|–)\s*[:\-]?\s*(\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}|\d{1,2}\s*[A-Za-z]{3,9}\s*\d{2,4})",
-            full_p1_norm,
+            hdr_scope_norm,
             re.IGNORECASE,
         )
         if not per_m:
@@ -671,36 +701,20 @@ def extract_scanned_summary_and_meta(
             meta["period_start"] = _normalize_date(per_m.group(1))
             meta["period_end"] = _normalize_date(per_m.group(2))
 
-        acc_m = re.search(r"(?:Account\s*(?:No\.?|Number|#)|A/c\s*No\.?)\s*[:\-]?\s*([X\*\d]{6,20})", full_p1, re.IGNORECASE)
+        acc_m = re.search(r"(?:Account\s*(?:No\.?|Number|#)|A/c\s*No\.?)\s*[:\-]?\s*([X\*\d]{6,20})", hdr_scope, re.IGNORECASE)
         if acc_m:
             meta["account_number"] = acc_m.group(1).strip()
 
-        open_m = re.search(r"A/C\s*Open\s*Date\s*[:\-]?\s*(\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4})", full_p1, re.IGNORECASE)
+        open_m = re.search(r"A/C\s*Open\s*Date\s*[:\-]?\s*(\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4})", hdr_scope, re.IGNORECASE)
         if open_m:
             meta["account_open_date"] = _normalize_date(open_m.group(1))
 
-        # Infer bank name from IFSC prefix or top text
-        ifsc_prefix_map = {
-            "HDFC": "HDFC BANK",
-            "SBIN": "STATE BANK OF INDIA",
-            "ICIC": "ICICI BANK",
-            "UTIB": "AXIS BANK",
-            "KKBK": "KOTAK MAHINDRA BANK",
-            "BARB": "BANK OF BARODA",
-            "KARB": "KARNATAKA BANK",
-            "UBIN": "UNION BANK OF INDIA",
-            "PUNB": "PUNJAB NATIONAL BANK",
-            "CNRB": "CANARA BANK",
-            "IDFB": "IDFC FIRST BANK",
-            "INDB": "INDUSIND BANK",
-            "YESB": "YES BANK",
-        }
-        if meta["ifsc"]:
-            meta["bank_name"] = ifsc_prefix_map.get(meta["ifsc"][:4], None)
-        if not meta["bank_name"]:
-            bank_m = re.search(r"\b([A-Z][A-Z\s&]{2,30}\bBANK(?:\s+(?:LTD|LIMITED|OF\s+INDIA))?)\b", full_p1)
-            if bank_m:
-                meta["bank_name"] = bank_m.group(1).strip()
+        # Use header bank name if found; only fall back to header-verified IFSC registry if bank name absent
+        if hdr_bank_name:
+            meta["bank_name"] = hdr_bank_name
+        elif meta["ifsc"]:
+            from app.lending_rules import IFSC_BANK_REGISTRY
+            meta["bank_name"] = IFSC_BANK_REGISTRY.get(meta["ifsc"][:4], None)
 
         for ln in p1_lines[:15]:
             m_hold = re.match(r"^(?:MR\.?|MRS\.?|MS\.?|SMT\.?|SHRI|M/S\.?)\s+([A-Z][A-Z\s\.]{3,45})$", ln["text"])
