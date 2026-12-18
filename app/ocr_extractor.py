@@ -492,14 +492,27 @@ def looks_like_digital_bank_statement(pdf_bytes: bytes) -> Optional[bool]:
     - Returns None if the PDF is scanned/image-only (let Vision OCR classify it).
     """
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    texts = [(doc[i].get_text("text") or "").strip() for i in range(min(3, len(doc)))]
-    doc.close()
-    combined = " ".join(texts).lower()
-    cleaned = re.sub(r"\s+", " ", combined).strip()
-    if len(cleaned) < 100:
-        return None
-    hits = sum(1 for kw in BANK_KEYWORDS if re.search(rf"\b{kw}\b", cleaned))
-    return hits >= 3
+    try:
+        chunks: List[str] = []
+        has_scanned_page = False
+        for i in range(len(doc)):
+            txt = (doc[i].get_text("text") or "").strip()
+            if len(re.sub(r"\s+", " ", txt)) < 80:
+                has_scanned_page = True
+            if txt:
+                chunks.append(txt)
+                # Fast early exit once bank statement signals are confirmed
+                if len(chunks) <= 3 or i == len(doc) - 1:
+                    cleaned_so_far = re.sub(r"\s+", " ", " ".join(chunks)).strip().lower()
+                    if len(cleaned_so_far) >= 100 and sum(1 for kw in BANK_KEYWORDS if re.search(rf"\b{kw}\b", cleaned_so_far)) >= 3:
+                        return True
+        combined = re.sub(r"\s+", " ", " ".join(chunks)).strip().lower()
+        if len(combined) < 100 or has_scanned_page:
+            return None
+        hits = sum(1 for kw in BANK_KEYWORDS if re.search(rf"\b{kw}\b", combined))
+        return hits >= 3
+    finally:
+        doc.close()
 
 
 def _cache_path(sha256: str, model: str, tenant_id: Optional[str] = None) -> Path:
@@ -650,16 +663,16 @@ async def extract_pdf_with_openai_ocr(
     max_concurrency: int = 10,
     use_cache: bool = True,
     tenant_id: Optional[str] = None,
-    token_budget: int = 120000,
+    token_budget: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
-    Universal cost-efficient hybrid PDF extraction:
+    Universal hybrid PDF extraction across ALL pages (no page limit):
     - Checks tenant-isolated encrypted/plain SHA-256 cache first (0 API calls on repeat PDFs).
-    - Classifies pages (digital/scanned/rotated/banner) via layout_mapper.
+    - Classifies all pages (digital/scanned/rotated/banner) via layout_mapper.
     - Digital pages: adaptive coordinate table extraction + 1 compact PII-redacted header call.
     - Scanned pages: Local OCR-first (OpenCV + PP-OCRv4) + adaptive coordinate parser,
-      with Stage-A high-res crop retries and Stage-B selective cropped Vision fallback ONLY for
-      genuinely unresolved rows, strictly enforcing per-document token_budget.
+      with Stage-A high-res crop retries and Stage-B selective cropped Vision fallback for
+      unresolved rows. Optional token_budget only applies when explicitly provided by caller.
     """
     resolved_key = (api_key or os.getenv("OPENAI_API_KEY") or "").strip()
     resolved_model = (model or os.getenv("OPENAI_MODEL") or "gpt-4o-mini").strip()
@@ -700,7 +713,7 @@ async def extract_pdf_with_openai_ocr(
     # Compact unknown-layout AI column mapping fallback (sends ONLY headers + 3-5 redacted sample rows!)
     if digital_pages and local_res is None and client is not None:
         sample = await asyncio.to_thread(prepare_unknown_layout_sample, pdf_bytes, dig_nums)
-        if sample and (prompt_tokens + completion_tokens + 1500) <= token_budget:
+        if sample and (token_budget is None or (prompt_tokens + completion_tokens + 1500) <= token_budget):
             mapped_layout = await map_unknown_layout_with_openai(
                 client=client,
                 model=resolved_model,
@@ -732,7 +745,7 @@ async def extract_pdf_with_openai_ocr(
         header_obj: Dict[str, Any] = {}
         gen_doc: Dict[str, Any] = {}
         doc_type = "BANK_STATEMENT"
-        if client is not None and (prompt_tokens + completion_tokens + 800) <= token_budget:
+        if client is not None and (token_budget is None or (prompt_tokens + completion_tokens + 800) <= token_budget):
             header_res = await _extract_header_only_with_openai(
                 client, resolved_model, digital_pages, total_pages, semaphore
             )
@@ -773,7 +786,7 @@ async def extract_pdf_with_openai_ocr(
         allowed_tb: List[List[Dict[str, Any]]] = []
         est_tok = prompt_tokens + completion_tokens
         for tb in text_batches:
-            if (est_tok + 2000) > token_budget:
+            if token_budget is not None and (est_tok + 2000) > token_budget:
                 budget_exhausted = True
                 break
             allowed_tb.append(tb)
@@ -825,11 +838,7 @@ async def extract_pdf_with_openai_ocr(
                 elif not _row_balance_verified(flat_sc, idx, reverse=reverse_order):
                     needs_crop_indices.append(idx)
 
-            # Cap crop retries on huge documents so dozens/hundreds of rows don't stall for minutes
-            max_crop_retries = 12
-            if len(needs_crop_indices) > max_crop_retries:
-                needs_crop_indices = needs_crop_indices[:max_crop_retries]
-
+            # Process ALL unresolved rows across every page (no artificial row cap)
             # Stage A: High-res OpenCV crop retry locally (0 OpenAI tokens, single fitz doc)
             def _run_stage_a_crops() -> List[int]:
                 unresolved: List[int] = []
@@ -898,7 +907,7 @@ async def extract_pdf_with_openai_ocr(
                         crop_specs.append((idx, int(coords["page"]), coords["bbox"]))
 
                 for b_start in range(0, len(crop_specs), 6):
-                    if (prompt_tokens + completion_tokens + 2200) > token_budget:
+                    if token_budget is not None and (prompt_tokens + completion_tokens + 2200) > token_budget:
                         budget_exhausted = True
                         break
                     chunk = crop_specs[b_start:b_start + 6]
@@ -1005,7 +1014,7 @@ async def extract_pdf_with_openai_ocr(
             allowed_vb: List[List[Dict[str, Any]]] = []
             est_tok = prompt_tokens + completion_tokens
             for vb in vision_batches:
-                if (est_tok + 2500) > token_budget:
+                if token_budget is not None and (est_tok + 2500) > token_budget:
                     budget_exhausted = True
                     break
                 allowed_vb.append(vb)

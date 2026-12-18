@@ -495,6 +495,53 @@ def test_bank_ifsc_header_isolation_and_conflict_checks() -> None:
             cpath.unlink()
 
 
+def test_unlimited_pages_analyzed_by_default() -> None:
+    """Verify large multi-page PDFs (e.g., 26 scanned pages -> 13 vision batches) analyze ALL pages with no page/budget cutoff."""
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+    from app.ocr_extractor import extract_pdf_with_openai_ocr
+
+    doc = fitz.open()
+    for i in range(26):
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((50, 50), f"Pg {i+1}")
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    async def fake_vision(client, model, batch, total_pages, semaphore):
+        return {
+            "pages": [
+                {
+                    "document_type": "BANK_STATEMENT",
+                    "page_number": p["page_number"],
+                    "extraction_mode": "vision_ocr",
+                    "raw_text": f"STATE BANK OF INDIA\nPage {p['page_number']}\n",
+                    "header": {"bank_name": "State Bank of India"} if p["page_number"] == 1 else {},
+                    "transactions": [
+                        {
+                            "date": "2026-10-01",
+                            "narration": f"UPI/TEST/PG{p['page_number']}",
+                            "transaction_type": "DEBIT",
+                            "debit": "10.00",
+                            "credit": "0.00",
+                            "balance": "1000.00",
+                        }
+                    ],
+                }
+                for p in batch
+            ],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 200, "cached_tokens": 0},
+        }
+
+    with patch("app.ocr_extractor._process_vision_batch", new=AsyncMock(side_effect=fake_vision)):
+        res = asyncio.run(extract_pdf_with_openai_ocr(pdf_bytes, api_key="sk-dummy", use_cache=False))
+
+    assert res["budget_exhausted"] is False
+    assert res["page_count"] == 26
+    assert len(res["pages"]) == 26
+    assert [p["page_number"] for p in res["pages"]] == list(range(1, 27))
+
+
 if __name__ == "__main__":
     test_synthetic_layouts_and_held_out()
     test_mandates_gst_salary_foir_and_quality_gates()
@@ -502,4 +549,5 @@ if __name__ == "__main__":
     test_real_idbi_and_karnataka_regressions()
     test_security_pii_encryption_and_tenants()
     test_bank_ifsc_header_isolation_and_conflict_checks()
+    test_unlimited_pages_analyzed_by_default()
     print("ALL UNIVERSAL P0/P1/P2/P3 SUITE TESTS PASSED!")

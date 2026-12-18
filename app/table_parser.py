@@ -166,10 +166,10 @@ def _infer_columns_from_rows(
     pages_lines: List[List[List[Tuple[Any, ...]]]],
     page_width: float,
 ) -> Optional[Dict[str, Any]]:
-    """Headerless fallback: cluster vertical alignments across date-anchored rows."""
+    """Headerless fallback: cluster vertical alignments across date-anchored rows across all pages."""
     num_xs: List[float] = []
     date_xs: List[float] = []
-    for lines in pages_lines[:4]:
+    for lines in pages_lines:
         for idx, line in enumerate(lines):
             if len(line) < 2:
                 continue

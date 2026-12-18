@@ -181,7 +181,7 @@ async def _run_full_pdf_pipeline(
     model: Optional[str] = None,
     use_cache: bool = True,
     tenant_id: Optional[str] = None,
-    token_budget: int = 120000,
+    token_budget: Optional[int] = None,
 ) -> Dict[str, Any]:
     safe_tenant = sanitize_tenant_id(tenant_id)
     if not pdf_bytes:

@@ -128,7 +128,7 @@ def build_chunks_from_report(
     monthly = report.get("monthly") or []
     if monthly:
         m_lines = ["Monthly Cashflow Summary:"]
-        for m in monthly[:24]:
+        for m in monthly:
             m_lines.append(
                 f"- {m.get('label', m.get('month'))}: Credits={m.get('total_credits')}, Debits={m.get('total_debits')}, Net={m.get('net_cash_flow')}, ADB={m.get('average_daily_balance')}"
             )
