@@ -563,6 +563,128 @@ def _row_balance_verified(flat_txs: List[Dict[str, Any]], idx: int, reverse: boo
     return prev_ok and next_ok
 
 
+def _collect_unresolved_indices(flat_txs: List[Dict[str, Any]], reverse: bool = False) -> List[int]:
+    """
+    Identify ONLY genuinely suspect/unresolved row indices without 3x over-flagging
+    verified neighboring rows on isolated single-row OCR errors.
+    """
+    from decimal import Decimal
+    TOL = Decimal("0.05")
+    n = len(flat_txs)
+    if n == 0:
+        return []
+    seq = list(reversed(range(n))) if reverse else list(range(n))
+
+    prev_ok = [False] * n
+    next_ok = [False] * n
+    for pos, idx in enumerate(seq):
+        cur = flat_txs[idx]
+        cb = _dec(cur.get("balance"))
+        cr = _dec(cur.get("credit")) or Decimal("0.00")
+        db = _dec(cur.get("debit")) or Decimal("0.00")
+        if cb is None:
+            continue
+        if pos > 0:
+            pb = _dec(flat_txs[seq[pos - 1]].get("balance"))
+            if pb is not None and abs((pb + cr - db) - cb) <= TOL:
+                prev_ok[pos] = True
+        if pos + 1 < n:
+            nxt = flat_txs[seq[pos + 1]]
+            nb = _dec(nxt.get("balance"))
+            ncr = _dec(nxt.get("credit")) or Decimal("0.00")
+            ndb = _dec(nxt.get("debit")) or Decimal("0.00")
+            if nb is not None and abs((cb + ncr - ndb) - nb) <= TOL:
+                next_ok[pos] = True
+
+    unresolved: List[int] = []
+    for pos, idx in enumerate(seq):
+        cur = flat_txs[idx]
+        if cur.get("_date_period_outlier") or not cur.get("balance"):
+            unresolved.append(idx)
+            continue
+        if n == 1:
+            continue
+        if pos == 0:
+            if not next_ok[pos]:
+                unresolved.append(idx)
+        elif pos == n - 1:
+            if not prev_ok[pos]:
+                unresolved.append(idx)
+        elif not prev_ok[pos] and not next_ok[pos]:
+            # Interior row fails both incoming & outgoing equations -> primary suspect
+            unresolved.append(idx)
+        elif not prev_ok[pos] and next_ok[pos]:
+            # Outgoing link holds, incoming fails -> row idx's debit/credit is primary suspect
+            unresolved.append(idx)
+    return unresolved
+
+
+def _render_composite_chunks_b64(
+    pdf_bytes: bytes,
+    header_page: int,
+    header_y_bounds: Tuple[float, float],
+    crop_specs: List[Tuple[int, int, List[float]]],
+    chunk_size: int = 10,
+    zoom: float = 2.2,
+) -> List[Tuple[List[int], str]]:
+    """
+    Open the PDF once and render all Stage-B composite PNG strips (default 10 rows per strip)
+    so parallel OpenAI Vision tasks do not repeatedly re-open large PDFs.
+    """
+    import cv2
+    import numpy as np
+
+    rendered: List[Tuple[List[int], str]] = []
+    if not crop_specs:
+        return rendered
+
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        pw = float(doc[0].rect.width or 595.0)
+        hp = doc[max(0, min(len(doc) - 1, header_page - 1))]
+        hy0 = max(0.0, header_y_bounds[0] - 8.0)
+        hy1 = min(float(hp.rect.height), header_y_bounds[1] + 6.0)
+        hdr_bgr = None
+        if hy1 > hy0:
+            pix_h = hp.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=fitz.Rect(0.0, hy0, pw, hy1), alpha=False)
+            arr_h = np.frombuffer(pix_h.samples, dtype=np.uint8).reshape(pix_h.height, pix_h.width, pix_h.n)
+            hdr_bgr = cv2.cvtColor(arr_h[:, :, :3], cv2.COLOR_RGB2BGR) if pix_h.n >= 3 else cv2.cvtColor(arr_h, cv2.COLOR_GRAY2BGR)
+
+        target_w = hdr_bgr.shape[1] if hdr_bgr is not None else int(pw * zoom)
+        sep = np.full((6, target_w, 3), 210, dtype=np.uint8)
+
+        for b_start in range(0, len(crop_specs), chunk_size):
+            chunk = crop_specs[b_start:b_start + chunk_size]
+            strips: List[np.ndarray] = [hdr_bgr] if hdr_bgr is not None else []
+            indices: List[int] = []
+            for tx_idx, pnum, bbox in chunk:
+                page = doc[pnum - 1]
+                ph = float(page.rect.height or 842.0)
+                y0 = max(0.0, float(bbox[1]) - 5.0)
+                y1 = min(ph, float(bbox[3]) + 5.0)
+                if y1 <= y0:
+                    continue
+                pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=fitz.Rect(0.0, y0, pw, y1), alpha=False)
+                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+                bgr = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_RGB2BGR) if pix.n >= 3 else cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+                if bgr.shape[1] != target_w:
+                    bgr = cv2.resize(bgr, (target_w, bgr.shape[0]))
+                cv2.putText(bgr, f"#{tx_idx}", (4, max(14, bgr.shape[0] // 2)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 30, 30), 1)
+                strips.append(sep)
+                strips.append(bgr)
+                indices.append(tx_idx)
+
+            if len(strips) <= 1 or not indices:
+                continue
+            comp = np.vstack(strips)
+            ok, buf = cv2.imencode(".png", comp)
+            if ok:
+                rendered.append((indices, base64.b64encode(buf.tobytes()).decode("ascii")))
+    finally:
+        doc.close()
+    return rendered
+
+
 def _render_composite_crop_b64(
     pdf_bytes: bytes,
     header_page: int,
@@ -696,7 +818,7 @@ async def extract_pdf_with_openai_ocr(
     banner_pages = [p for p in inspected if p["mode"] == "skip_banner"]
     scanned_pages = [p for p in inspected if p["mode"] == "scanned_ocr"]
 
-    client = AsyncOpenAI(api_key=resolved_key, timeout=45.0, max_retries=1) if resolved_key else None
+    client = AsyncOpenAI(api_key=resolved_key, timeout=60.0, max_retries=1) if resolved_key else None
     semaphore = asyncio.Semaphore(max_concurrency)
 
     all_pages: List[Dict[str, Any]] = []
@@ -807,17 +929,50 @@ async def extract_pdf_with_openai_ocr(
     scanned_fallback_vision_used = False
     if scanned_pages:
         scanned_nums = [p["page_number"] for p in scanned_pages]
-        ocr_pages = await asyncio.to_thread(ocr_pdf_pages_local, pdf_bytes, scanned_nums, 2.5, use_cache)
-        sm = await asyncio.to_thread(extract_scanned_summary_and_meta, ocr_pages)
-        scanned_meta = sm.get("metadata") or {}
-        printed_summary = sm.get("printed_summary") or {}
-        scanned_res = await asyncio.to_thread(
-            extract_statement_from_ocr_pages,
-            ocr_pages,
-            None,
-            scanned_meta.get("period_start"),
-            scanned_meta.get("period_end"),
-        )
+        # Early 5-page probe on large scanned PDFs: if local OCR cannot map columns at all,
+        # avoid spending minutes running local OCR on pages 6..N before parallel Vision fallback.
+        if len(scanned_nums) >= 10 and client is not None:
+            probe_nums = scanned_nums[:5]
+            probe_ocr = await asyncio.to_thread(ocr_pdf_pages_local, pdf_bytes, probe_nums, 2.0, use_cache)
+            probe_sm = await asyncio.to_thread(extract_scanned_summary_and_meta, probe_ocr)
+            probe_meta = probe_sm.get("metadata") or {}
+            probe_res = await asyncio.to_thread(
+                extract_statement_from_ocr_pages,
+                probe_ocr,
+                None,
+                probe_meta.get("period_start"),
+                probe_meta.get("period_end"),
+            )
+            if probe_res is None:
+                ocr_pages = probe_ocr
+                scanned_meta = probe_meta
+                printed_summary = probe_sm.get("printed_summary") or {}
+                scanned_res = None
+            else:
+                rest_ocr = await asyncio.to_thread(ocr_pdf_pages_local, pdf_bytes, scanned_nums[5:], 2.0, use_cache)
+                ocr_pages = probe_ocr + rest_ocr
+                sm = await asyncio.to_thread(extract_scanned_summary_and_meta, ocr_pages)
+                scanned_meta = sm.get("metadata") or {}
+                printed_summary = sm.get("printed_summary") or {}
+                scanned_res = await asyncio.to_thread(
+                    extract_statement_from_ocr_pages,
+                    ocr_pages,
+                    None,
+                    scanned_meta.get("period_start"),
+                    scanned_meta.get("period_end"),
+                )
+        else:
+            ocr_pages = await asyncio.to_thread(ocr_pdf_pages_local, pdf_bytes, scanned_nums, 2.0, use_cache)
+            sm = await asyncio.to_thread(extract_scanned_summary_and_meta, ocr_pages)
+            scanned_meta = sm.get("metadata") or {}
+            printed_summary = sm.get("printed_summary") or {}
+            scanned_res = await asyncio.to_thread(
+                extract_statement_from_ocr_pages,
+                ocr_pages,
+                None,
+                scanned_meta.get("period_start"),
+                scanned_meta.get("period_end"),
+            )
 
         if scanned_res:
             used_local_scanned_ocr = True
@@ -828,27 +983,26 @@ async def extract_pdf_with_openai_ocr(
             reverse_order = bool(sc_layout.get("reverse_order", False))
             flat_sc = [tx for p in scanned_nums for tx in sc_tables.get(p, [])]
 
-            # Identify ONLY truly unresolved rows (balance chain fails, period outlier, missing amount/balance)
-            needs_crop_indices: List[int] = []
-            for idx, tx in enumerate(flat_sc):
-                if tx.get("_date_period_outlier"):
-                    needs_crop_indices.append(idx)
-                elif not tx.get("balance"):
-                    needs_crop_indices.append(idx)
-                elif not _row_balance_verified(flat_sc, idx, reverse=reverse_order):
-                    needs_crop_indices.append(idx)
+            # Identify ONLY genuinely unresolved rows without 3x over-flagging healthy neighbors
+            needs_crop_indices = _collect_unresolved_indices(flat_sc, reverse=reverse_order)
 
-            # Process ALL unresolved rows across every page (no artificial row cap)
-            # Stage A: High-res OpenCV crop retry locally (0 OpenAI tokens, single fitz doc)
+            # Stage A: High-res OpenCV crop retry locally (0 OpenAI tokens, single fitz doc).
+            # When OpenAI Vision (Stage B) is available and >30 rows broke, do fast single-pass Stage A
+            # on the first 30 rows and route remaining rows straight to parallel Stage B.
             def _run_stage_a_crops() -> List[int]:
                 unresolved: List[int] = []
                 if not needs_crop_indices:
                     return unresolved
+                fast_a = client is not None and len(needs_crop_indices) > 15
+                local_limit = 30 if (client is not None and len(needs_crop_indices) > 30) else len(needs_crop_indices)
+                local_targets = needs_crop_indices[:local_limit]
+                overflow_targets = needs_crop_indices[local_limit:]
+
                 intervals = sc_layout.get("intervals") or {}
                 pw_map = {int(op.page_no): float(op.page_width) for op in ocr_pages}
                 doc_a = fitz.open(stream=pdf_bytes, filetype="pdf")
                 try:
-                    for idx in needs_crop_indices:
+                    for idx in local_targets:
                         tx = flat_sc[idx]
                         coords = tx.get("coordinates") or {}
                         bbox = coords.get("bbox")
@@ -857,7 +1011,14 @@ async def extract_pdf_with_openai_ocr(
                             unresolved.append(idx)
                             continue
                         pw = pw_map.get(int(pno), 595.0)
-                        crop_res = ocr_crop_region_highres(pdf_bytes, int(pno), (0.0, bbox[1], pw, bbox[3]), zoom=3.5, doc=doc_a)
+                        crop_res = ocr_crop_region_highres(
+                            pdf_bytes,
+                            int(pno),
+                            (0.0, bbox[1], pw, bbox[3]),
+                            zoom=3.4,
+                            doc=doc_a,
+                            fast_mode=fast_a,
+                        )
                         if crop_res.get("words") and intervals:
                             fixed_any = False
                             for w in crop_res["words"]:
@@ -891,11 +1052,12 @@ async def extract_pdf_with_openai_ocr(
                         unresolved.append(idx)
                 finally:
                     doc_a.close()
+                unresolved.extend(overflow_targets)
                 return unresolved
 
             still_unresolved = await asyncio.to_thread(_run_stage_a_crops)
 
-            # Stage B: Selective cropped OpenAI Vision fallback ONLY if genuinely broken rows remain
+            # Stage B: Parallel selective cropped OpenAI Vision fallback ONLY if genuinely broken rows remain
             if still_unresolved and client is not None:
                 hb_map = sc_layout.get("header_bottom_by_page") or {}
                 hdr_page = sorted(hb_map.keys())[0] if hb_map else scanned_nums[0]
@@ -906,46 +1068,59 @@ async def extract_pdf_with_openai_ocr(
                     if coords.get("page") and coords.get("bbox"):
                         crop_specs.append((idx, int(coords["page"]), coords["bbox"]))
 
-                for b_start in range(0, len(crop_specs), 6):
-                    if token_budget is not None and (prompt_tokens + completion_tokens + 2200) > token_budget:
+                rendered_chunks = await asyncio.to_thread(
+                    _render_composite_chunks_b64,
+                    pdf_bytes,
+                    hdr_page,
+                    (max(0.0, hdr_bot - 28.0), hdr_bot),
+                    crop_specs,
+                    10,
+                    2.2,
+                )
+                allowed_chunks: List[Tuple[List[int], str]] = []
+                est_tok = prompt_tokens + completion_tokens
+                for chunk_indices, comp_b64 in rendered_chunks:
+                    if token_budget is not None and (est_tok + 2200) > token_budget:
                         budget_exhausted = True
                         break
-                    chunk = crop_specs[b_start:b_start + 6]
-                    comp_b64 = _render_composite_crop_b64(
-                        pdf_bytes, hdr_page, (max(0.0, hdr_bot - 28.0), hdr_bot), chunk
+                    allowed_chunks.append((chunk_indices, comp_b64))
+                    est_tok += 2200
+
+                if allowed_chunks:
+                    vision_results = await asyncio.gather(
+                        *[
+                            _run_selective_cropped_vision(client, resolved_model, comp_b64, chunk_indices, semaphore)
+                            for chunk_indices, comp_b64 in allowed_chunks
+                        ]
                     )
-                    if not comp_b64:
-                        continue
-                    v_res = await _run_selective_cropped_vision(
-                        client, resolved_model, comp_b64, [c[0] for c in chunk], semaphore
-                    )
-                    api_calls_made += 1
-                    prompt_tokens += v_res["usage"]["prompt_tokens"]
-                    completion_tokens += v_res["usage"]["completion_tokens"]
-                    scanned_fallback_vision_used = True
-                    for vr in v_res["rows"]:
-                        vidx = vr.get("idx")
-                        if not isinstance(vidx, int) or vidx < 0 or vidx >= len(flat_sc):
-                            continue
-                        target_tx = flat_sc[vidx]
-                        vd = _normalize_date(vr.get("date") or "") if vr.get("date") else None
-                        if vd:
-                            target_tx["date"] = vd
-                            target_tx["value_date"] = vd
-                            target_tx.pop("_date_period_outlier", None)
-                        vdb = _clean_amount(vr.get("debit") or "") if vr.get("debit") else None
-                        vcr = _clean_amount(vr.get("credit") or "") if vr.get("credit") else None
-                        vbal = _clean_amount(vr.get("balance") or "", is_balance=True) if vr.get("balance") else None
-                        if vcr and float(vcr) > 0:
-                            target_tx["credit"] = vcr
-                            target_tx["debit"] = "0.00"
-                            target_tx["transaction_type"] = "CREDIT"
-                        elif vdb and float(vdb) > 0:
-                            target_tx["debit"] = vdb
-                            target_tx["credit"] = "0.00"
-                            target_tx["transaction_type"] = "DEBIT"
-                        if vbal:
-                            target_tx["balance"] = vbal
+                    for v_res in vision_results:
+                        api_calls_made += 1
+                        prompt_tokens += v_res["usage"]["prompt_tokens"]
+                        completion_tokens += v_res["usage"]["completion_tokens"]
+                        scanned_fallback_vision_used = True
+                        for vr in v_res["rows"]:
+                            vidx = vr.get("idx")
+                            if not isinstance(vidx, int) or vidx < 0 or vidx >= len(flat_sc):
+                                continue
+                            target_tx = flat_sc[vidx]
+                            vd = _normalize_date(vr.get("date") or "") if vr.get("date") else None
+                            if vd:
+                                target_tx["date"] = vd
+                                target_tx["value_date"] = vd
+                                target_tx.pop("_date_period_outlier", None)
+                            vdb = _clean_amount(vr.get("debit") or "") if vr.get("debit") else None
+                            vcr = _clean_amount(vr.get("credit") or "") if vr.get("credit") else None
+                            vbal = _clean_amount(vr.get("balance") or "", is_balance=True) if vr.get("balance") else None
+                            if vcr and float(vcr) > 0:
+                                target_tx["credit"] = vcr
+                                target_tx["debit"] = "0.00"
+                                target_tx["transaction_type"] = "CREDIT"
+                            elif vdb and float(vdb) > 0:
+                                target_tx["debit"] = vdb
+                                target_tx["credit"] = "0.00"
+                                target_tx["transaction_type"] = "DEBIT"
+                            if vbal:
+                                target_tx["balance"] = vbal
 
             # Assemble page dictionaries cleanly from local OCR + any repaired crops
             sc_ifsc = scanned_meta.get("ifsc")

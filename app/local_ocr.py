@@ -27,7 +27,7 @@ import numpy as np
 from app.table_parser import _clean_amount, _normalize_date
 
 CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
-PREPROC_VERSION = "v1"
+PREPROC_VERSION = "v2"
 
 _ENGINE_LOCK = threading.Lock()
 _RAPID_OCR_INSTANCE: Any = None
@@ -259,17 +259,17 @@ def _extract_page_image_bgr(
                     if decoded is not None and decoded.shape[1] >= 900 and decoded.shape[0] >= 1100:
                         sha = hashlib.sha256(raw_bytes).hexdigest()
                         ih, iw = decoded.shape[:2]
-                        if iw > 1850 or ih > 2600:
-                            scale = min(1850.0 / iw, 2600.0 / ih)
+                        if iw > 1550 or ih > 2150:
+                            scale = min(1550.0 / iw, 2150.0 / ih)
                             decoded = cv2.resize(decoded, (max(1, int(iw * scale)), max(1, int(ih * scale))), interpolation=cv2.INTER_AREA)
                         return decoded, sha, "embedded_image"
     except Exception:
         pass
 
-    # Clamp effective zoom on oversized page dimensions (> 2100px wide) to avoid slowness on huge canvases
+    # Clamp effective zoom on oversized page dimensions (> 1650px wide) to avoid slowness on huge canvases
     eff_zoom = zoom
-    if page_w * zoom > 2100.0:
-        eff_zoom = max(1.5, 2100.0 / max(1.0, page_w))
+    if page_w * zoom > 1650.0:
+        eff_zoom = max(1.8, 1650.0 / max(1.0, page_w))
     pix = page.get_pixmap(matrix=fitz.Matrix(eff_zoom, eff_zoom), alpha=False)
     arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
     if pix.n >= 3:
@@ -319,6 +319,67 @@ def _split_ocr_box_into_words(
     return words
 
 
+_PROSE_DATE_OR_AMT_RE = re.compile(
+    r"(?:\d[\d,]*\.\d{2}|\b\d{1,2}[-/](?:[01]?\d|[A-Za-z]{3})[-/]\d{2,4}\b)"
+)
+
+
+def _run_rapidocr_fast(
+    ocr: Any,
+    img_bgr: np.ndarray,
+    use_cls: bool = False,
+    allow_prose_skip: bool = False,
+) -> Any:
+    """
+    Execute RapidOCR det -> optional wide-prose disclaimer skip -> rec.
+    On trailing non-tabular pages (>= 12 boxes, >= 10 full-width lines, <= 2 right-column cells),
+    samples 5 boxes first; if none contain dates or decimal amounts, skips recognizing 50+ wide legal prose boxes.
+    """
+    if not allow_prose_skip or use_cls or not hasattr(ocr, "auto_text_det"):
+        result, _ = ocr(img_bgr, use_cls=use_cls)
+        return result
+
+    img_loaded = ocr.load_img(img_bgr)
+    raw_h, raw_w = img_loaded.shape[:2]
+    img_p, ratio_h, ratio_w = ocr.preprocess(img_loaded)
+    op_record: Dict[str, Any] = {"preprocess": {"ratio_h": ratio_h, "ratio_w": ratio_w}}
+    img_p, op_record = ocr.maybe_add_letterbox(img_p, op_record)
+    dt_boxes, det_elapse = ocr.auto_text_det(img_p)
+    if dt_boxes is None:
+        return None
+
+    proc_w = max(1.0, float(img_p.shape[1]))
+    wide_cnt = 0
+    right_narrow_cnt = 0
+    for box in dt_boxes:
+        xs = [float(p[0]) for p in box]
+        x0, x1 = min(xs), max(xs)
+        bw = x1 - x0
+        if bw > 0.62 * proc_w:
+            wide_cnt += 1
+        elif x0 > 0.52 * proc_w and bw < 0.25 * proc_w:
+            right_narrow_cnt += 1
+
+    target_boxes = dt_boxes
+    if len(dt_boxes) >= 12 and wide_cnt >= 10 and right_narrow_cnt <= 2:
+        n = len(dt_boxes)
+        sample_idxs = sorted({0, 1, 2, max(0, n // 2), min(n - 1, n // 2 + 1)})
+        sample_boxes = [dt_boxes[i] for i in sample_idxs if i < n]
+        sample_crops = ocr.get_crop_img_list(img_p, sample_boxes)
+        sample_rec, _ = ocr.text_rec(sample_crops, False)
+        has_tx_signal = any(_PROSE_DATE_OR_AMT_RE.search(str(txt or "")) for txt, _ in (sample_rec or []))
+        if not has_tx_signal:
+            origin_samples = ocr._get_origin_points(sample_boxes, op_record, raw_h, raw_w)
+            ocr_res, _ = ocr.get_final_res(origin_samples, None, sample_rec, det_elapse, 0.0, 0.0)
+            return ocr_res
+
+    crop_imgs = ocr.get_crop_img_list(img_p, target_boxes)
+    rec_res, rec_elapse = ocr.text_rec(crop_imgs, False)
+    origin_boxes = ocr._get_origin_points(target_boxes, op_record, raw_h, raw_w)
+    ocr_res, _ = ocr.get_final_res(origin_boxes, None, rec_res, det_elapse, 0.0, rec_elapse)
+    return ocr_res
+
+
 def _run_rapidocr_on_bgr(
     img_bgr: np.ndarray,
     page_w: float,
@@ -326,6 +387,7 @@ def _run_rapidocr_on_bgr(
     clip_offset_pt: Tuple[float, float] = (0.0, 0.0),
     clip_size_pt: Optional[Tuple[float, float]] = None,
     use_cls: bool = False,
+    allow_prose_skip: bool = False,
 ) -> Tuple[List[Tuple[float, float, float, float, str, float]], float, int, str]:
     """Run RapidOCR (or PaddleOCR / Tesseract fallback) on a BGR image."""
     ih, iw = img_bgr.shape[:2]
@@ -341,7 +403,7 @@ def _run_rapidocr_on_bgr(
 
     try:
         ocr = _get_rapid_ocr()
-        result, _ = ocr(img_bgr, use_cls=use_cls)
+        result = _run_rapidocr_fast(ocr, img_bgr, use_cls=use_cls, allow_prose_skip=allow_prose_skip)
         if result:
             for item in result:
                 box, text, score = item[0], item[1], float(item[2])
@@ -425,7 +487,7 @@ def _run_tesseract_on_bgr(
 def ocr_pdf_pages_local(
     pdf_bytes: bytes,
     page_numbers: Optional[List[int]] = None,
-    zoom: float = 2.5,
+    zoom: float = 2.0,
     use_cache: bool = True,
 ) -> List[PageOCRResult]:
     """
@@ -471,18 +533,22 @@ def ocr_pdf_pages_local(
             proc_img = _deskew_bgr(bgr_raw, skew) if abs(skew) >= 0.45 else bgr_raw
 
             words, mean_conf, low_cnt, engine_used = _run_rapidocr_on_bgr(
-                proc_img, page_w, page_h, use_cls=(page_rot != 0)
+                proc_img, page_w, page_h, use_cls=(page_rot != 0), allow_prose_skip=(pno >= 3)
             )
 
             # Adaptive quality guard: try CLAHE+denoise only when raw quality is weak or sparse
             if mean_conf < 0.66 or len(words) < 6:
-                clahe_img, _ = preprocess_bgr_image(bgr_raw, mode="clahe_denoise")
-                w2, mc2, lc2, eng2 = _run_rapidocr_on_bgr(
-                    clahe_img, page_w, page_h, use_cls=(page_rot != 0)
-                )
-                if (len(w2) > len(words) * 1.15) or (mc2 > mean_conf + 0.03 and len(w2) >= len(words) * 0.85):
-                    words, mean_conf, low_cnt, engine_used = w2, mc2, lc2, eng2
-                    mode_used = "clahe_denoise"
+                # Avoid re-running full CLAHE on detected disclaimer/prose skips that yielded >=3 readable words
+                if pno >= 3 and len(words) >= 3 and mean_conf >= 0.78:
+                    pass
+                else:
+                    clahe_img, _ = preprocess_bgr_image(bgr_raw, mode="clahe_denoise")
+                    w2, mc2, lc2, eng2 = _run_rapidocr_on_bgr(
+                        clahe_img, page_w, page_h, use_cls=(page_rot != 0), allow_prose_skip=(pno >= 3)
+                    )
+                    if (len(w2) > len(words) * 1.15) or (mc2 > mean_conf + 0.03 and len(w2) >= len(words) * 0.85):
+                        words, mean_conf, low_cnt, engine_used = w2, mc2, lc2, eng2
+                        mode_used = "clahe_denoise"
 
             res = PageOCRResult(
                 page_no=pno,
@@ -518,8 +584,9 @@ def ocr_crop_region_highres(
     pdf_bytes: bytes,
     page_no: int,
     bbox_pdf: Tuple[float, float, float, float],
-    zoom: float = 3.8,
+    zoom: float = 3.5,
     doc: Optional[fitz.Document] = None,
+    fast_mode: bool = False,
 ) -> Dict[str, Any]:
     """
     Stage-A local high-resolution retry on a specific PDF coordinate bounding box.
@@ -551,7 +618,8 @@ def ocr_crop_region_highres(
             bgr, pw, ph, clip_offset_pt=(x0, y0), clip_size_pt=(clip.width, clip.height)
         )
         best_w, best_mc, best_eng = w1, mc1, eng1
-        if not w1 or mc1 < 0.85:
+        clahe_thresh = 0.62 if fast_mode else 0.72
+        if not w1 or mc1 < clahe_thresh:
             clahe_img, _ = preprocess_bgr_image(bgr, mode="clahe_denoise")
             w2, mc2, _, eng2 = _run_rapidocr_on_bgr(
                 clahe_img, pw, ph, clip_offset_pt=(x0, y0), clip_size_pt=(clip.width, clip.height)
@@ -559,7 +627,7 @@ def ocr_crop_region_highres(
             if w2 and (not w1 or (mc2 > mc1 and len(w2) >= len(w1))):
                 best_w, best_mc, best_eng = w2, mc2, eng2
 
-        if not best_w or best_mc < 0.78:
+        if not fast_mode and (not best_w or best_mc < 0.65):
             tess_w, tess_mc = _run_tesseract_on_bgr(bgr, clip.width, clip.height, clip_offset_pt=(x0, y0))
             if tess_w and (not best_w or tess_mc > best_mc + 0.08):
                 best_w, best_mc, best_eng = tess_w, tess_mc, "pytesseract"
