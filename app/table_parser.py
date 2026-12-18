@@ -267,9 +267,13 @@ def _parse_pages_with_layout(
     time_l, time_r = intervals.get("time", (-1.0, -1.0))
     drcr_l, drcr_r = intervals.get("drcr", (-1.0, -1.0))
     rem_l, rem_r = intervals.get("remarks", (-1.0, -1.0))
+    ign_l, ign_r = intervals.get("ignore_num", (-1.0, -1.0))
     effective_date_l = max(0.0, min(date_l, cols["date"] - 42.0))
-    if ser_r > ser_l:
-        effective_date_l = max(ser_r - 6.0, min(date_l, cols["date"] - 42.0))
+    if val_r > val_l and val_r <= cols["date"]:
+        # ICICI-style statements put Value Date left of Transaction Date; never let effective_date_l spill into Value Date
+        effective_date_l = max(date_l, val_r - 1.0)
+    elif ser_r > ser_l and ser_r <= cols["date"]:
+        effective_date_l = max(ser_r - 2.0, min(date_l, cols["date"] - 42.0))
     effective_date_r = date_r
     if val_r > val_l and val_l > cols["date"]:
         effective_date_r = min(date_r, val_l)
@@ -385,6 +389,8 @@ def _parse_pages_with_layout(
                 elif wx < effective_date_l and txt.isdigit():
                     serial_words.append(txt)
                 elif val_r > val_l and val_l <= wx <= val_r:
+                    continue
+                elif ign_r > ign_l and ign_l <= wx <= ign_r:
                     continue
                 elif time_r > time_l and time_l <= wx <= time_r:
                     time_words.append(txt)
@@ -586,20 +592,25 @@ def prepare_unknown_layout_sample(pdf_bytes: bytes, page_numbers: List[int]) -> 
     if not page_numbers:
         return None
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    p = doc[page_numbers[0] - 1]
-    page_w = float(p.rect.width)
-    lines = _group_words_into_lines(p.get_text("words"))
-    doc.close()
-
-    header_candidates = []
-    sample_rows = []
-    for line in lines:
-        txt = " ".join(w[4] for w in line).strip()
-        low = txt.lower()
-        if any(k in low for k in ("date", "balance", "debit", "credit", "amount", "narration", "description", "particulars", "withdrawal", "deposit")):
-            header_candidates.append(txt)
-        if any(FULL_DATE_RE.match(w[4]) for w in line[:3]) and len(sample_rows) < 5:
-            sample_rows.append([{"text": w[4], "x0": w[0], "x1": w[2]} for w in line])
+    page_w = float(doc[page_numbers[0] - 1].rect.width)
+    header_candidates: List[str] = []
+    sample_rows: List[List[Dict[str, Any]]] = []
+    try:
+        for pno in page_numbers[:3]:
+            p = doc[pno - 1]
+            page_w = float(p.rect.width)
+            lines = _group_words_into_lines(p.get_text("words"))
+            for line in lines:
+                txt = " ".join(w[4] for w in line).strip()
+                low = txt.lower()
+                if len(header_candidates) < 6 and any(k in low for k in ("date", "balance", "debit", "credit", "amount", "narration", "description", "particulars", "withdrawal", "deposit")):
+                    header_candidates.append(txt)
+                if any(FULL_DATE_RE.match(w[4]) for w in line[:5]) and len(sample_rows) < 5:
+                    sample_rows.append([{"text": w[4], "x0": w[0], "x1": w[2]} for w in line])
+            if sample_rows:
+                break
+    finally:
+        doc.close()
 
     if not sample_rows:
         return None
@@ -676,7 +687,7 @@ def extract_digital_statement_with_layout(
     checked, ok = _check_balance_chain(flat_txs, reverse=reverse)
     if checked >= 5 and (ok / checked) < 0.85:
         chk_alt, ok_alt = _check_balance_chain(flat_txs, reverse=not reverse)
-        if chk_alt >= 5 and (ok_alt / chk_alt) >= 0.85:
+        if chk_alt >= 5 and (ok_alt / chk_alt) > (ok / max(1, checked)):
             checked, ok = chk_alt, ok_alt
     if checked >= 5 and (ok / checked) < 0.85:
         # Column swap check on unlabeled 2-amount columns if balance chain fails
@@ -688,7 +699,10 @@ def extract_digital_statement_with_layout(
             txs_sw = _parse_pages_with_layout(pages_lines, swapped, sw_iv, header_bottom_by_page, rep_top, rep_bot)
             flat_sw = [tx for p in page_numbers for tx in txs_sw.get(p, [])]
             chk2, ok2 = _check_balance_chain(flat_sw, reverse=reverse)
-            if chk2 >= 5 and (ok2 / chk2) >= 0.90:
+            chk2_alt, ok2_alt = _check_balance_chain(flat_sw, reverse=not reverse)
+            if ok2_alt > ok2:
+                chk2, ok2 = chk2_alt, ok2_alt
+            if chk2 >= 5 and (ok2 / chk2) >= 0.85:
                 return {
                     "txs_by_page": txs_sw,
                     "layout_meta": {
@@ -699,7 +713,11 @@ def extract_digital_statement_with_layout(
                     },
                     "printed_summary": extract_printed_summary_from_text(page_texts),
                 }
-        return None
+        # Preserve fast digital extraction on explicit/detected header statements (>=35% chain)
+        # instead of discarding 50-100+ page statements to slow text-LLM batches.
+        has_explicit_headers = bool(header_bottom_by_page) or (explicit_layout is not None)
+        if not (has_explicit_headers and len(flat_txs) >= 10 and (ok / checked) >= 0.35):
+            return None
 
     return {
         "txs_by_page": txs_by_page,

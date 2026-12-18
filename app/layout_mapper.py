@@ -229,7 +229,7 @@ def classify_pdf_pages_detailed(pdf_bytes: bytes) -> Dict[str, Any]:
 
 def _match_header_phrase(phrase: str) -> Optional[str]:
     """Match normalized multi-word or single-word column headers cleanly."""
-    raw_stripped = (phrase or "").strip()
+    raw_stripped = re.sub(r"[*:\s]+$", "", (phrase or "").strip())
     if raw_stripped in ("#", "S#", "Sr#"):
         return "serial"
     clean = re.sub(r"\([^)]*\)", "", raw_stripped.lower()).strip()
@@ -241,7 +241,7 @@ def _match_header_phrase(phrase: str) -> Optional[str]:
         return None
 
     # Exact multi-word phrases first (prevents "Txn Date" from matching "Txn" -> id!)
-    if clean in ("s.no", "sr no", "sr.no", "sl no", "sl.no", "sno", "serial no", "s no") or clean_nodot in ("s no", "sr no", "sl no", "sno", "serial no"):
+    if clean in ("s.no", "sr no", "sr.no", "sl no", "sl.no", "sno", "serial no", "s no", "sr") or clean_nodot in ("s no", "sr no", "sl no", "sno", "serial no", "s no.", "no"):
         return "serial"
     if clean_nodot in ("value date", "val date", "val dt", "valuedate", "value dt"):
         return "value_date"
@@ -249,21 +249,23 @@ def _match_header_phrase(phrase: str) -> Optional[str]:
         return "date"
     if clean_nodot in ("txn time", "tran time", "time", "transaction time"):
         return "time"
-    if clean in ("cheque no", "cheque no.", "chq no", "chq no.", "cheque", "chq", "cheque number", "chq/ref no", "chq/ref. no.", "inst no") or clean_nodot in ("cheque no", "chq no", "cheque", "chq", "cheque number", "chq/ref no", "chq/ref", "chq ref no", "inst no"):
+    if clean in ("cheque no", "cheque no.", "chq no", "chq no.", "cheque", "chq", "cheque number", "chq/ref no", "chq/ref. no.", "inst no") or clean_nodot in ("cheque no", "chq no", "cheque", "chq", "cheque number", "chq/ref no", "chq/ref", "chq ref no", "inst no", "cheque no"):
         return "cheque"
     if clean in ("ref no", "ref no.", "reference", "reference no", "reference number", "utr", "utr no", "txn id", "transaction id", "tran id", "ref", "id") or clean_nodot in ("ref no", "reference", "reference no", "reference number", "utr", "utr no", "txn id", "transaction id", "tran id", "ref", "id"):
         return "id"
-    if clean in ("description", "narration", "particulars", "remarks", "details", "transaction remarks", "transaction details", "tran particulars"):
+    if clean in ("description", "narration", "particulars", "remarks", "details", "transaction remarks", "transaction details", "tran particulars", "mode"):
         return "remarks"
-    if clean in ("withdrawal", "withdrawals", "debit", "debits", "withdrawal amt", "debit amount", "dr", "dr amount"):
+    if clean in ("withdrawal", "withdrawals", "debit", "debits", "withdrawal amt", "withdrawal amount", "debit amount", "debit amt", "dr", "dr amount"):
         return "debit"
-    if clean in ("deposit", "deposits", "credit", "credits", "deposit amt", "credit amount", "cr", "cr amount"):
+    if clean in ("deposit", "deposits", "credit", "credits", "deposit amt", "deposit amount", "credit amount", "credit amt", "cr", "cr amount"):
         return "credit"
+    if clean in ("auto sweep", "reverse sweep", "sweep", "mod bal", "mod balance"):
+        return "ignore_num"
     if clean in ("amount", "amt", "txn amount", "transaction amount", "amount inr"):
         return "amount"
     if clean in ("dr/cr", "cr/dr", "drcr", "crdr", "type", "txn type", "dr / cr"):
         return "drcr"
-    if clean in ("balance", "bal", "running balance", "closing balance", "closing bal", "available balance"):
+    if clean in ("balance", "bal", "running balance", "closing balance", "closing bal", "available balance", "total balance"):
         return "balance"
 
     # Compact prefix/suffix matching for wrapped single tokens
@@ -283,6 +285,8 @@ def _match_header_phrase(phrase: str) -> Optional[str]:
         return "amount"
     if compact in ("drcr", "crdr", "dr/cr", "cr/dr", "type"):
         return "drcr"
+    if compact in ("autosweep", "reversesweep", "modbal", "modbalance"):
+        return "ignore_num"
     if compact in ("reference", "refno", "utr"):
         return "id"
     return None

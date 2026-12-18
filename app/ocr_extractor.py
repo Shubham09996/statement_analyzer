@@ -904,7 +904,7 @@ async def extract_pdf_with_openai_ocr(
     elif digital_pages:
         if client is None:
             raise ValueError("OpenAI API key is missing for fallback text extraction.")
-        text_batches = _chunk_digital_batches(digital_pages, max_pages=5, max_chars=12000)
+        text_batches = _chunk_digital_batches(digital_pages, max_pages=2, max_chars=4500)
         allowed_tb: List[List[Dict[str, Any]]] = []
         est_tok = prompt_tokens + completion_tokens
         for tb in text_batches:

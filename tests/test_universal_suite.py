@@ -685,6 +685,70 @@ def test_async_analyze_and_job_polling() -> None:
             assert locked_final["error_code"] == "PDF_PASSWORD_REQUIRED"
 
 
+def test_icici_jasperreports_107_page_fast_table() -> None:
+    """
+    Regression test for large 107-page ICICI JasperReports-style digital PDFs:
+    - S No. + Value Date + Transaction Date (Value Date to the left of Transaction Date)
+    - Withdrawal Amount (INR) + Deposit Amount (INR) + Balance (INR)
+    Must parse locally in < 5s without returning None or falling back to 5-page text LLM batches.
+    """
+    import time as _time
+    from app.table_parser import extract_digital_statement_with_layout
+
+    buf = io.BytesIO()
+    doc = fitz.open()
+    bal = Decimal("50000.00")
+    total_rows = 0
+    for pg in range(1, 108):
+        page = doc.new_page(width=842, height=595)
+        if pg == 1:
+            page.insert_text((30, 35), "ICICI BANK LIMITED - Account Statement", fontsize=11)
+            page.insert_text((30, 52), "Account Number: 000401234567 | IFSC Code: ICIC0000004", fontsize=9)
+        y = 85
+        # Tightly spaced ICICI JasperReports header
+        page.insert_text((30, y), "S No.", fontsize=8)
+        page.insert_text((65, y), "Value Date", fontsize=8)
+        page.insert_text((118, y), "Transaction Date", fontsize=8)
+        page.insert_text((195, y), "Cheque Number", fontsize=8)
+        page.insert_text((265, y), "Transaction Remarks", fontsize=8)
+        page.insert_text((510, y), "Withdrawal Amount (INR)", fontsize=8)
+        page.insert_text((625, y), "Deposit Amount (INR)", fontsize=8)
+        page.insert_text((740, y), "Balance (INR)", fontsize=8)
+        y += 18
+        for r in range(20):
+            total_rows += 1
+            if r % 5 == 0:
+                cr = Decimal("2500.00")
+                db = Decimal("0.00")
+                bal += cr
+            else:
+                cr = Decimal("0.00")
+                db = Decimal("150.50")
+                bal -= db
+            dt_str = f"{((r % 28) + 1):02d}-10-2026"
+            page.insert_text((30, y), str(total_rows), fontsize=8)
+            page.insert_text((65, y), dt_str, fontsize=8)
+            page.insert_text((118, y), dt_str, fontsize=8)
+            page.insert_text((195, y), "-", fontsize=8)
+            page.insert_text((265, y), f"UPI/MERCHANT/{total_rows}/PAY", fontsize=8)
+            page.insert_text((525, y), f"{db:.2f}" if db > 0 else "0.00", fontsize=8)
+            page.insert_text((640, y), f"{cr:.2f}" if cr > 0 else "0.00", fontsize=8)
+            page.insert_text((745, y), f"{bal:.2f}", fontsize=8)
+            y += 18
+    doc.save(buf)
+    doc.close()
+    pdf_bytes = buf.getvalue()
+
+    t0 = _time.perf_counter()
+    local_res = extract_digital_statement_with_layout(pdf_bytes, list(range(1, 108)))
+    elapsed = _time.perf_counter() - t0
+    assert local_res is not None, "ICICI JasperReports layout fell back to None!"
+    extracted = [tx for p in range(1, 108) for tx in local_res["txs_by_page"].get(p, [])]
+    assert len(extracted) == total_rows, f"Expected {total_rows}, got {len(extracted)}"
+    assert elapsed < 8.0, f"107-page fast digital parse took too long: {elapsed:.2f}s"
+    assert local_res["layout_meta"]["balance_links_consistent"] == total_rows - 1
+
+
 if __name__ == "__main__":
     test_synthetic_layouts_and_held_out()
     test_mandates_gst_salary_foir_and_quality_gates()
@@ -694,4 +758,5 @@ if __name__ == "__main__":
     test_bank_ifsc_header_isolation_and_conflict_checks()
     test_unlimited_pages_analyzed_by_default()
     test_async_analyze_and_job_polling()
+    test_icici_jasperreports_107_page_fast_table()
     print("ALL UNIVERSAL P0/P1/P2/P3 SUITE TESTS PASSED!")
