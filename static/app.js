@@ -109,11 +109,13 @@
     $("analyzeBtn").disabled = true;
     $("progressTitle").textContent = `Analyzing ${selectedFile.name}...`;
     const tStart = Date.now();
+    let pollTimer = null;
     const baseDetail = "Inspecting PDF metadata/fonts/overlays, running OCR extraction, and reconciling balances...";
+    let phaseDetail = baseDetail;
     $("progressDetail").textContent = baseDetail;
     const progressTimer = setInterval(() => {
       const sec = Math.floor((Date.now() - tStart) / 1000);
-      $("progressDetail").textContent = `${baseDetail} (${sec}s elapsed — large/scanned 6-month PDFs may take 30–90s on first run)`;
+      $("progressDetail").textContent = `${phaseDetail} (${sec}s elapsed — large/scanned 6-month PDFs run in background without gateway timeout)`;
     }, 1000);
 
     try {
@@ -125,21 +127,55 @@
       const overrideKey = $("apiKeyOverride").value.trim();
       if (overrideKey) formData.append("api_key", overrideKey);
 
-      const res = await fetch("/api/analyze", { method: "POST", body: formData });
-      const data = await res.json();
-      if (!res.ok) {
-        if (data.error_code === "PDF_PASSWORD_REQUIRED" || data.error_code === "INVALID_PDF_PASSWORD") {
+      const submitRes = await fetch("/api/analyze-async", { method: "POST", body: formData });
+      const submitData = await submitRes.json();
+      if (!submitRes.ok) {
+        if (submitData.error_code === "PDF_PASSWORD_REQUIRED" || submitData.error_code === "INVALID_PDF_PASSWORD") {
           $("pdfPasswordInput").focus();
           $("pdfPasswordInput").style.borderColor = "var(--amber)";
         }
-        throw new Error(data.detail || `HTTP ${res.status}`);
+        throw new Error(submitData.detail || `HTTP ${submitRes.status}`);
       }
+
+      const jobId = submitData.job_id;
+      phaseDetail = `Queued background job ${jobId} — extracting all pages and reconciling balances...`;
+
+      const data = await new Promise((resolve, reject) => {
+        const pollOnce = async () => {
+          try {
+            const jobRes = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+            const jobData = await jobRes.json();
+            if (!jobRes.ok) {
+              reject(new Error(jobData.detail || `HTTP ${jobRes.status}`));
+              return;
+            }
+            if (jobData.status === "COMPLETED") {
+              resolve(jobData.result);
+              return;
+            }
+            if (jobData.status === "FAILED") {
+              if (jobData.error_code === "PDF_PASSWORD_REQUIRED" || jobData.error_code === "INVALID_PDF_PASSWORD") {
+                $("pdfPasswordInput").focus();
+                $("pdfPasswordInput").style.borderColor = "var(--amber)";
+              }
+              reject(new Error(jobData.detail || "Background analysis failed."));
+              return;
+            }
+            pollTimer = setTimeout(pollOnce, 2000);
+          } catch (pollErr) {
+            reject(pollErr);
+          }
+        };
+        pollTimer = setTimeout(pollOnce, 1000);
+      });
+
       $("pdfPasswordInput").style.borderColor = "var(--border)";
       renderReport(data);
     } catch (err) {
       showError(`Analysis Error: ${err.message}`);
     } finally {
       clearInterval(progressTimer);
+      if (pollTimer) clearTimeout(pollTimer);
       $("progressCard").classList.add("hidden");
       $("analyzeBtn").disabled = false;
     }

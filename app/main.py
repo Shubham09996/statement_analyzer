@@ -10,7 +10,9 @@ import base64
 import json
 import math
 import os
+import re
 import time
+import uuid
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -36,16 +38,26 @@ from app.rag import (
     load_rag_index,
     save_rag_index,
 )
-from app.security import log_audit_event, prune_expired_cache, sanitize_tenant_id
+from app.security import (
+    CACHE_DIR,
+    log_audit_event,
+    prune_expired_cache,
+    read_secure_json,
+    sanitize_tenant_id,
+    write_secure_json,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 STATIC_DIR = BASE_DIR / "static"
 SAMPLE_JSON_PATH = BASE_DIR / "BSA-20261204-8BC4821567.json"
+JOBS_DIR = CACHE_DIR / "jobs"
 
 _REPORT_STORE: OrderedDict[str, Dict[str, Any]] = OrderedDict()
 _REPORT_STORE_MAX = 15
+_JOBS: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+_JOBS_MAX = 100
 _METRICS: Dict[str, Any] = {
     "analyze_requests": 0,
     "rag_queries": 0,
@@ -66,6 +78,31 @@ def _store_report_for_pagination(report: Dict[str, Any], tenant_id: str = "defau
     _REPORT_STORE.move_to_end(key)
     while len(_REPORT_STORE) > _REPORT_STORE_MAX:
         _REPORT_STORE.popitem(last=False)
+
+
+def _save_job_state(job_id: str, state: Dict[str, Any]) -> None:
+    _JOBS[job_id] = state
+    _JOBS.move_to_end(job_id)
+    while len(_JOBS) > _JOBS_MAX:
+        _JOBS.popitem(last=False)
+    try:
+        write_secure_json(JOBS_DIR / f"{job_id}.json", state)
+    except Exception:
+        pass
+
+
+def _load_job_state(job_id: str) -> Optional[Dict[str, Any]]:
+    if not re.match(r"^[a-f0-9]{16,64}$", job_id or ""):
+        return None
+    mem = _JOBS.get(job_id)
+    if mem is not None:
+        return mem
+    disk = read_secure_json(JOBS_DIR / f"{job_id}.json")
+    if disk:
+        _JOBS[job_id] = disk
+        _JOBS.move_to_end(job_id)
+        return disk
+    return None
 
 
 def _paginate_report_transactions(
@@ -464,6 +501,249 @@ async def analyze_pdf_base64(req: AnalyzeBase64Request) -> JSONResponse:
     if isinstance(result, JSONResponse):
         return result
     return JSONResponse(content=result)
+
+
+async def _execute_async_analysis_job(
+    job_id: str,
+    pdf_bytes: bytes,
+    filename: str,
+    password: Optional[str],
+    api_key: Optional[str],
+    model: Optional[str],
+    use_cache: bool,
+    tenant_id: str,
+    created_at: float,
+) -> None:
+    try:
+        res = await _run_full_pdf_pipeline(
+            pdf_bytes=pdf_bytes,
+            filename=filename,
+            password=password,
+            api_key=api_key,
+            model=model,
+            use_cache=use_cache,
+            tenant_id=tenant_id,
+        )
+        if isinstance(res, JSONResponse):
+            try:
+                body = json.loads(res.body.decode("utf-8"))
+            except Exception:
+                body = {"detail": "Analysis failed."}
+            _save_job_state(
+                job_id,
+                {
+                    "job_id": job_id,
+                    "status": "FAILED",
+                    "tenant_id": tenant_id,
+                    "filename": filename,
+                    "created_at": created_at,
+                    "updated_at": time.time(),
+                    "status_code": res.status_code,
+                    "error_code": body.get("error_code"),
+                    "detail": body.get("detail") or "Analysis failed.",
+                },
+            )
+            return
+
+        _save_job_state(
+            job_id,
+            {
+                "job_id": job_id,
+                "status": "COMPLETED",
+                "tenant_id": tenant_id,
+                "filename": filename,
+                "created_at": created_at,
+                "updated_at": time.time(),
+                "result": res,
+            },
+        )
+    except HTTPException as exc:
+        _save_job_state(
+            job_id,
+            {
+                "job_id": job_id,
+                "status": "FAILED",
+                "tenant_id": tenant_id,
+                "filename": filename,
+                "created_at": created_at,
+                "updated_at": time.time(),
+                "status_code": exc.status_code,
+                "error_code": None,
+                "detail": exc.detail,
+            },
+        )
+    except Exception as exc:
+        _save_job_state(
+            job_id,
+            {
+                "job_id": job_id,
+                "status": "FAILED",
+                "tenant_id": tenant_id,
+                "filename": filename,
+                "created_at": created_at,
+                "updated_at": time.time(),
+                "status_code": 500,
+                "error_code": None,
+                "detail": f"Analysis failed: {exc}",
+            },
+        )
+
+
+def _enqueue_analysis_job(
+    pdf_bytes: bytes,
+    filename: str,
+    password: Optional[str],
+    api_key: Optional[str],
+    model: Optional[str],
+    use_cache: bool,
+    tenant_id: Optional[str],
+) -> JSONResponse:
+    if not pdf_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded PDF is empty.")
+    if not pdf_bytes.lstrip().startswith(b"%PDF"):
+        raise HTTPException(status_code=400, detail="Please upload a valid PDF file (%PDF header missing).")
+    resolved_key = (api_key or "").strip() or (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not resolved_key:
+        raise HTTPException(
+            status_code=400,
+            detail="OpenAI API key is not configured. Provide api_key or set OPENAI_API_KEY in .env.",
+        )
+
+    safe_tenant = sanitize_tenant_id(tenant_id)
+    job_id = uuid.uuid4().hex
+    now_ts = time.time()
+    _save_job_state(
+        job_id,
+        {
+            "job_id": job_id,
+            "status": "PROCESSING",
+            "tenant_id": safe_tenant,
+            "filename": filename,
+            "created_at": now_ts,
+            "updated_at": now_ts,
+        },
+    )
+    task = asyncio.create_task(
+        _execute_async_analysis_job(
+            job_id=job_id,
+            pdf_bytes=pdf_bytes,
+            filename=filename,
+            password=password,
+            api_key=api_key,
+            model=model,
+            use_cache=use_cache,
+            tenant_id=safe_tenant,
+            created_at=now_ts,
+        )
+    )
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+    return JSONResponse(
+        status_code=202,
+        content={
+            "job_id": job_id,
+            "status": "PROCESSING",
+            "poll_url": f"/api/v1/jobs/{job_id}",
+        },
+    )
+
+
+@app.post("/api/analyze-async")
+@app.post("/api/v1/analyze-async", dependencies=[Depends(verify_service_api_key)])
+async def analyze_pdf_async(
+    file: UploadFile = File(..., description="PDF bank statement"),
+    password: Optional[str] = Form(default=None, description="Optional PDF password if encrypted"),
+    api_key: Optional[str] = Form(default=None),
+    model: Optional[str] = Form(default=None),
+    use_cache: bool = Form(default=True),
+    x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-ID"),
+) -> JSONResponse:
+    """Queue PDF analysis in the background and return a job_id immediately (avoids proxy timeouts on large PDFs)."""
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are accepted. Please upload a valid bank statement PDF.")
+    pdf_bytes = await file.read()
+    return _enqueue_analysis_job(
+        pdf_bytes=pdf_bytes,
+        filename=file.filename,
+        password=password,
+        api_key=api_key,
+        model=model,
+        use_cache=use_cache,
+        tenant_id=x_tenant_id,
+    )
+
+
+@app.post("/api/v1/analyze-base64-async", dependencies=[Depends(verify_service_api_key)])
+async def analyze_pdf_base64_async(
+    req: AnalyzeBase64Request,
+    x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-ID"),
+) -> JSONResponse:
+    """Queue base64 PDF analysis in the background and return a job_id immediately."""
+    if req.filename and not req.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are accepted. Please upload a valid bank statement PDF.")
+    raw_b64 = req.pdf_base64.strip()
+    if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        pdf_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 PDF payload.")
+    return _enqueue_analysis_job(
+        pdf_bytes=pdf_bytes,
+        filename=req.filename or "statement.pdf",
+        password=req.password,
+        api_key=req.api_key,
+        model=req.model,
+        use_cache=req.use_cache,
+        tenant_id=x_tenant_id,
+    )
+
+
+@app.get("/api/jobs/{job_id}")
+@app.get("/api/v1/jobs/{job_id}", dependencies=[Depends(verify_service_api_key)])
+async def get_analysis_job_status(
+    job_id: str,
+    tx_page: Optional[int] = Query(default=None, ge=1, description="Optional transaction page for paginated response"),
+    tx_page_size: int = Query(default=200, ge=1, le=2000, description="Page size when tx_page is set"),
+    include_transactions: bool = Query(default=True, description="Set false to omit full transactions array"),
+    x_tenant_id: Optional[str] = Header(default=None, alias="X-Tenant-ID"),
+) -> JSONResponse:
+    """Poll status and retrieve the completed report for an async PDF analysis job."""
+    job = _load_job_state(job_id)
+    if not job or job.get("tenant_id") != sanitize_tenant_id(x_tenant_id):
+        raise HTTPException(status_code=404, detail="Analysis job not found.")
+
+    status = job.get("status", "PROCESSING")
+    elapsed = round(max(0.0, (job.get("updated_at") if status != "PROCESSING" else time.time()) - float(job.get("created_at") or time.time())), 2)
+
+    if status == "PROCESSING":
+        return JSONResponse(
+            status_code=200,
+            content={"job_id": job_id, "status": "PROCESSING", "elapsed_sec": elapsed},
+        )
+    if status == "FAILED":
+        return JSONResponse(
+            status_code=200,
+            content={
+                "job_id": job_id,
+                "status": "FAILED",
+                "elapsed_sec": elapsed,
+                "status_code": job.get("status_code", 500),
+                "error_code": job.get("error_code"),
+                "detail": job.get("detail") or "Analysis failed.",
+            },
+        )
+
+    rep = job.get("result") or {}
+    return JSONResponse(
+        status_code=200,
+        content={
+            "job_id": job_id,
+            "status": "COMPLETED",
+            "elapsed_sec": elapsed,
+            "result": _paginate_report_transactions(rep, tx_page, tx_page_size, include_transactions),
+        },
+    )
 
 
 @app.post("/api/ask")

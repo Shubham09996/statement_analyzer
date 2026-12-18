@@ -542,6 +542,149 @@ def test_unlimited_pages_analyzed_by_default() -> None:
     assert [p["page_number"] for p in res["pages"]] == list(range(1, 27))
 
 
+def test_async_analyze_and_job_polling() -> None:
+    """
+    Async endpoints must accept uploads immediately with HTTP 202 and allow
+    polling /api/v1/jobs/{job_id} until COMPLETED or FAILED, enforcing tenant
+    isolation and surfacing password/422 errors cleanly.
+    """
+    import base64
+    import time as _time
+    from unittest.mock import AsyncMock, patch
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((40, 60), "STATE BANK OF INDIA\nAccount No: 12345678901\nIFS Code: SBIN0001234")
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    # Also build an encrypted PDF to verify 422 FAILED reporting
+    enc_doc = fitz.open()
+    enc_page = enc_doc.new_page()
+    enc_page.insert_text((40, 60), "STATE BANK OF INDIA")
+    enc_bytes = enc_doc.tobytes(encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="secret123", owner_pw="owner123")
+    enc_doc.close()
+
+    async def fake_extract(*args, **kwargs):
+        return {
+            "bank_name": "State Bank of India",
+            "bank_code": "SBIN",
+            "ifsc": "SBIN0001234",
+            "account_holder_name": "Test User",
+            "account_number_masked": "XXXXXX8901",
+            "period_start": "2026-10-01",
+            "period_end": "2026-10-31",
+            "printed_summary": {"opening_balance": "1000.00", "closing_balance": "900.00"},
+            "pages": [
+                {
+                    "page_number": 1,
+                    "extraction_mode": "vision_ocr",
+                    "raw_text": "STATE BANK OF INDIA\nIFS Code: SBIN0001234\n",
+                    "header": {"bank_name": "State Bank of India", "ifsc": "SBIN0001234"},
+                    "transactions": [
+                        {
+                            "date": "2026-10-02",
+                            "narration": "UPI/TEST/MERCHANT",
+                            "transaction_type": "DEBIT",
+                            "debit": "100.00",
+                            "credit": "0.00",
+                            "balance": "900.00",
+                        }
+                    ],
+                }
+            ],
+            "token_usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150, "estimated_cost_usd": 0.0},
+            "page_count": 1,
+            "extraction_method": "vision_ocr",
+            "parser": "openai_hybrid",
+            "cache_hit": False,
+            "budget_exhausted": False,
+            "api_calls_made": 1,
+        }
+
+    with TestClient(app) as client:
+        with patch("app.main.extract_pdf_with_openai_ocr", new=AsyncMock(side_effect=fake_extract)):
+            # 1) Multipart async upload
+            submit_res = client.post(
+                "/api/v1/analyze-async",
+                files={"file": ("sbi.pdf", pdf_bytes, "application/pdf")},
+                data={"api_key": "sk-dummy", "use_cache": "false"},
+                headers={"X-Tenant-ID": "tenant_async_a"},
+            )
+            assert submit_res.status_code == 202, submit_res.text
+            submit_body = submit_res.json()
+            assert submit_body["status"] == "PROCESSING"
+            job_id = submit_body["job_id"]
+            assert submit_body["poll_url"] == f"/api/v1/jobs/{job_id}"
+
+            # 2) Tenant isolation on job polling
+            wrong_tenant = client.get(f"/api/v1/jobs/{job_id}", headers={"X-Tenant-ID": "tenant_async_b"})
+            assert wrong_tenant.status_code == 404
+
+            # 3) Poll until COMPLETED
+            final_body = None
+            for _ in range(40):
+                poll_res = client.get(f"/api/v1/jobs/{job_id}", headers={"X-Tenant-ID": "tenant_async_a"})
+                assert poll_res.status_code == 200
+                final_body = poll_res.json()
+                if final_body["status"] in ("COMPLETED", "FAILED"):
+                    break
+                _time.sleep(0.05)
+
+            assert final_body is not None
+            assert final_body["status"] == "COMPLETED", final_body
+            report = final_body["result"]
+            assert report["metadata"]["bank_name"] == "State Bank of India"
+            assert len(report["transactions"]) == 1
+
+            # 4) Base64 async upload
+            b64_res = client.post(
+                "/api/v1/analyze-base64-async",
+                json={
+                    "filename": "sbi_b64.pdf",
+                    "pdf_base64": base64.b64encode(pdf_bytes).decode("ascii"),
+                    "api_key": "sk-dummy",
+                    "use_cache": False,
+                },
+                headers={"X-Tenant-ID": "tenant_async_a"},
+            )
+            assert b64_res.status_code == 202, b64_res.text
+            b64_job_id = b64_res.json()["job_id"]
+            b64_final = None
+            for _ in range(40):
+                r = client.get(f"/api/v1/jobs/{b64_job_id}", headers={"X-Tenant-ID": "tenant_async_a"})
+                assert r.status_code == 200
+                b64_final = r.json()
+                if b64_final["status"] in ("COMPLETED", "FAILED"):
+                    break
+                _time.sleep(0.05)
+            assert b64_final is not None and b64_final["status"] == "COMPLETED", b64_final
+
+            # 5) Locked PDF failure status via async job
+            locked_res = client.post(
+                "/api/v1/analyze-async",
+                files={"file": ("locked.pdf", enc_bytes, "application/pdf")},
+                data={"api_key": "sk-dummy", "use_cache": "false"},
+                headers={"X-Tenant-ID": "tenant_async_a"},
+            )
+            assert locked_res.status_code == 202
+            locked_job_id = locked_res.json()["job_id"]
+            locked_final = None
+            for _ in range(40):
+                r = client.get(f"/api/v1/jobs/{locked_job_id}", headers={"X-Tenant-ID": "tenant_async_a"})
+                assert r.status_code == 200
+                locked_final = r.json()
+                if locked_final["status"] in ("COMPLETED", "FAILED"):
+                    break
+                _time.sleep(0.05)
+            assert locked_final is not None
+            assert locked_final["status"] == "FAILED"
+            assert locked_final["status_code"] == 422
+            assert locked_final["error_code"] == "PDF_PASSWORD_REQUIRED"
+
+
 if __name__ == "__main__":
     test_synthetic_layouts_and_held_out()
     test_mandates_gst_salary_foir_and_quality_gates()
@@ -550,4 +693,5 @@ if __name__ == "__main__":
     test_security_pii_encryption_and_tenants()
     test_bank_ifsc_header_isolation_and_conflict_checks()
     test_unlimited_pages_analyzed_by_default()
+    test_async_analyze_and_job_polling()
     print("ALL UNIVERSAL P0/P1/P2/P3 SUITE TESTS PASSED!")
